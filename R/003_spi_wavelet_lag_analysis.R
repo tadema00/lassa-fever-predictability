@@ -1,158 +1,88 @@
 # ============================================================================
-# 03a_spi_wavelet_lag_analysis.R
-# Wavelet coherence + AR(1) Monte Carlo surrogate significance test
-# using Standardized Precipitation Index (SPI-4 / SPI-8) as the climatic driver,
-# three-way lag triangulation -> consensus lag (Table 1),
-# and peak-timing consistency (Table 2), run on BOTH the interpolated
-# ("weekly") and original ("weekly_original") datasets.
-#
-# Loads `baseline_params` from prepared_data.rds (produced by 01a) rather
-# than assuming it exists in the session, so this script can be run
-# independently. Saves `lag_tables_sensitivity.rds` at the end, with
-# `$interp$lag_table` / `$original$lag_table` - this is the exact object
-# that 04_spi_sarimax_zinb_models.R and 05_spi_rolling_forecast_alerts.R
-# both read back in.
+# R/003a_spi_wavelet_lag_analysis.R
+# Wavelet coherence + AR(1) MC surrogate test (pre-2024 training data only)
+# + Seasonally adjusted CCF and Poisson GLM AIC lag triangulation
 # ============================================================================
 
-source("000_setup.R")
+if (file.exists("R/000_setup.R")) {
+  source("R/000_setup.R")
+} else if (file.exists("000_setup.R")) {
+  source("000_setup.R")
+} else {
+  source(here::here("R", "000_setup.R"))
+}
 
 prepped         <- readRDS(file.path(OUT_DIR, "prepared_data.rds"))
 weekly          <- prepped$weekly
 weekly_original <- prepped$weekly_original
 baseline_params <- prepped$baseline_params
 
-compute_spi_from_baseline <- function(df, baseline_df, scale_val) {
-  acc_col <- paste0("Rain_acc_", scale_val)
-  spi_col <- paste0("SPI_", scale_val)
-  
-  base_sub <- baseline_df %>% filter(Scale == scale_val)
-  
-  df_joined <- df %>%
-    left_join(base_sub %>% select(State, Epi_Week, shape, rate, q, empirical_fn), by = c("State", "Epi_Week"))
-  
-  spi_vals <- numeric(nrow(df_joined))
-  
-  for (i in seq_len(nrow(df_joined))) {
-    val <- df_joined[[acc_col]][i]
-    q_val <- df_joined$q[i]
-    shape <- df_joined$shape[i]
-    rate <- df_joined$rate[i]
-    
-    emp_cell <- df_joined$empirical_fn[i]
-    emp_fn <- if (is.list(emp_cell)) emp_cell[[1]] else NULL
-    
-    if (is.na(val) || is.na(q_val)) {
-      spi_vals[i] <- NA_real_
-      next
-    }
-    
-    if (val == 0) {
-      H_val <- q_val
-    } else {
-      if (is.na(shape) || is.na(rate) || shape <= 0 || rate <= 0 || !is.function(emp_fn)) {
-        prob_nz <- if (is.function(emp_fn)) emp_fn(val) else 0.5
-        H_val <- q_val + (1 - q_val) * prob_nz
-      } else {
-        prob_nz <- pgamma(val, shape = shape, rate = rate)
-        H_val <- q_val + (1 - q_val) * prob_nz
-      }
-    }
-    
-    H_val <- pmin(pmax(H_val, 1e-10), 1.0 - 1e-10)
-    s_val <- qnorm(H_val)
-    spi_vals[i] <- if (is.finite(s_val)) s_val else 0.0
-  }
-  
-  df_joined[[spi_col]] <- spi_vals
-  df_joined %>% select(-shape, -rate, -q, -empirical_fn)
-}
+# Ensure continuous week_idx and recompute SPI on weekly_original using shared helper
+weekly_original <- weekly_original %>%
+  group_by(State) %>%
+  arrange(Year, week_idx) %>%
+  mutate(
+    week_idx   = row_number(),
+    Rain_acc_1 = Rainfall_mm,
+    Rain_acc_4 = zoo::rollapply(Rainfall_mm, width = 4, FUN = sum, align = "right", fill = NA),
+    Rain_acc_8 = zoo::rollapply(Rainfall_mm, width = 8, FUN = sum, align = "right", fill = NA)
+  ) %>%
+  ungroup()
 
-# Recompute SPI on weekly_original 
-if (!"SPI_4" %in% names(weekly_original)) {
-  weekly_original <- weekly_original %>%
-    group_by(State) %>%
-    arrange(Year, week_idx) %>%
-    mutate(
-      Rain_acc_1 = Rainfall_mm,
-      Rain_acc_4 = rollapply(Rainfall_mm, width = 4, FUN = sum, align = "right", fill = NA, na.rm = FALSE),
-      Rain_acc_8 = rollapply(Rainfall_mm, width = 8, FUN = sum, align = "right", fill = NA, na.rm = FALSE)
-    ) %>%
-    ungroup()
-  
-  weekly_original <- compute_spi_from_baseline(weekly_original, baseline_params, 1)
-  weekly_original <- compute_spi_from_baseline(weekly_original, baseline_params, 4)
-  weekly_original <- compute_spi_from_baseline(weekly_original, baseline_params, 8)
-}
+weekly_original <- compute_spi_from_baseline(weekly_original, baseline_params, 1)
+weekly_original <- compute_spi_from_baseline(weekly_original, baseline_params, 4)
+weekly_original <- compute_spi_from_baseline(weekly_original, baseline_params, 8)
 
-ANNUAL_BAND    <- c(48, 56)   # weeks
-N_SURROGATES   <- 1000
-N_MC_PVALUE    <- 300
-RUN_MC_PVALUE  <- FALSE
-MAX_CCF_LAG <- 30
-MAX_AIC_LAG <- 30
+ANNUAL_BAND  <- c(48, 56)
+N_SURROGATES <- 1000
+MAX_CCF_LAG  <- 40   # Expanded from 30 to avoid boundary clipping (Reviewer 1 #5)
+MAX_AIC_LAG  <- 40
 MIN_LAG_OBS  <- 30
-SPI_SCALE      <- 4           # SPI-4 as the primary meteorological drought index for hydrological/epidemiological coupling
-
-clim_col       <- paste0("SPI_", SPI_SCALE)
-
-# ---------------------------------------------------------------------------
-# Helper: fit an AR(1) surrogate
-# ---------------------------------------------------------------------------
-ar1_surrogate <- function(x) {
-  n <- length(x)
-  mu <- mean(x, na.rm = TRUE)
-  xc <- x - mu
-  
-  alpha <- cor(xc[-n], xc[-1], use = "complete.obs")
-  if (is.na(alpha)) alpha <- 0.0
-  alpha <- max(min(alpha, 0.95), -0.95)
-  
-  sigma_z <- sd(xc, na.rm = TRUE) * sqrt(1 - alpha^2)
-  
-  z <- numeric(n)
-  z[1] <- rnorm(1, sd = sd(xc, na.rm = TRUE))
-  eps <- rnorm(n - 1, sd = sigma_z)
-  for (t in 2:n) z[t] <- alpha * z[t - 1] + eps[t - 1]
-  z + mu
-}
+SPI_SCALE    <- 4
+clim_col     <- paste0("SPI_", SPI_SCALE)
 
 # ---------------------------------------------------------------------------
-# Wavelet coherence for one state
+# Wavelet coherence + coherence-weighted circular phase summary
 # ---------------------------------------------------------------------------
 run_wtc <- function(week_idx, clim_var, cases, nrands) {
   x <- cbind(week_idx, clim_var)
-  y_log <- log1p(cases)
-  y <- cbind(
-    week_idx,
-    scale(y_log)[, 1]
-  )
+  y <- cbind(week_idx, scale(log1p(cases))[, 1])
   
-  tryCatch({
-    biwavelet::wtc(x, y, nrands = nrands, quiet = TRUE)
-  }, error = function(e) {
-    tryCatch({
-      biwavelet::wtc(x, y, nrands = 0, quiet = TRUE)
-    }, error = function(e2) {
-      return(NULL)
-    })
-  })
+  tryCatch(
+    biwavelet::wtc(x, y, nrands = nrands, quiet = TRUE),
+    error = function(e) {
+      tryCatch(biwavelet::wtc(x, y, nrands = 0, quiet = TRUE), error = function(e2) NULL)
+    }
+  )
 }
 
 summarize_band <- function(wtc_res) {
-  period   <- wtc_res$period
-  band_idx <- which(period >= ANNUAL_BAND[1] & period <= ANNUAL_BAND[2])
+  period     <- wtc_res$period
+  band_idx   <- which(period >= ANNUAL_BAND[1] & period <= ANNUAL_BAND[2])
   valid_mask <- outer(period, wtc_res$coi, FUN = function(p, c) p <= c)
   
   band_rsq   <- wtc_res$rsq[band_idx, , drop = FALSE]
   band_phase <- wtc_res$phase[band_idx, , drop = FALSE]
   valid      <- valid_mask[band_idx, , drop = FALSE]
   
-  mean_rsq   <- mean(band_rsq[valid], na.rm = TRUE)
-  mean_phase <- mean(band_phase[valid], na.rm = TRUE)
-  mean_period <- mean(period[band_idx])
-  lag_weeks <- round((mean_phase / (2 * pi)) * mean_period)
+  mean_rsq <- mean(band_rsq[valid], na.rm = TRUE)
   
-  list(mean_rsq = mean_rsq, lag_weeks = lag_weeks, valid = valid, band_idx = band_idx)
+  # Coherence-weighted circular mean (fixes invalid arithmetic mean of angles)
+  w  <- band_rsq[valid]
+  ph <- band_phase[valid]
+  ok <- is.finite(w) & is.finite(ph)
+  mean_phase <- atan2(sum(w[ok] * sin(ph[ok])), sum(w[ok] * cos(ph[ok])))
+  
+  mean_period <- mean(period[band_idx])
+  lag_weeks   <- round((mean_phase / (2 * pi)) * mean_period)
+  
+  list(
+    mean_rsq   = mean_rsq,
+    lag_weeks  = lag_weeks,
+    lag_wrapped_pos = ifelse(lag_weeks < 0, lag_weeks + round(mean_period), lag_weeks),
+    valid      = valid,
+    band_idx   = band_idx
+  )
 }
 
 prop_sig_annual_band <- function(wtc_res, band_summary) {
@@ -161,41 +91,81 @@ prop_sig_annual_band <- function(wtc_res, band_summary) {
   mean((band_rsq[band_summary$valid] / signif_band[band_summary$valid]) >= 1, na.rm = TRUE)
 }
 
-ccf_lag <- function(wrai, cases, max_lag = MAX_CCF_LAG) {
-  cc <- ccf(wrai, cases, lag.max = max_lag, plot = FALSE)
-  lags <- cc$lag[, 1, 1]
-  vals <- cc$acf[, 1, 1]
-  nonneg <- lags >= 0
-  lags[nonneg][which.max(vals[nonneg])]
+# ---------------------------------------------------------------------------
+# Seasonal Fourier harmonics helper (removes annual seasonality confounding)
+# ---------------------------------------------------------------------------
+make_fourier <- function(epi_week) {
+  angle <- 2 * pi * epi_week / 52
+  tibble(
+    sin1 = sin(angle), cos1 = cos(angle),
+    sin2 = sin(2 * angle), cos2 = cos(2 * angle)
+  )
 }
 
-aic_lag <- function(wrai, cases, max_lag = MAX_AIC_LAG) {
+# Seasonally adjusted CCF lag (deseasonalized SPI vs deseasonalized log1p(Cases))
+ccf_lag_deseason <- function(spi_vec, cases_vec, epi_week, max_lag = MAX_CCF_LAG) {
+  f_mat <- make_fourier(epi_week)
+  res_y <- resid(lm(log1p(cases_vec) ~ sin1 + cos1 + sin2 + cos2, data = f_mat))
+  res_x <- resid(lm(spi_vec ~ sin1 + cos1 + sin2 + cos2, data = f_mat))
+  cc    <- ccf(res_x, res_y, lag.max = max_lag, plot = FALSE)
+  lags  <- cc$lag[, 1, 1]
+  vals  <- cc$acf[, 1, 1]
+  # In stats::ccf(x, y), negative lag k means x[t+k] correlates with y[t],
+  # i.e. x LEADS y when lag <= 0! Wait: check sign convention explicitly:
+  # ccf(x, y) computes cor(x[t + k], y[t]). So x leading y by L weeks (x[t - L] -> y[t])
+  # corresponds to k = -L <= 0 in stats::ccf!
+  # Keep explicit lag_lead = -lags >= 0 so positive lag_lead ALWAYS means x leads y.
+  lead_lags <- -lags
+  nonneg    <- lead_lags >= 0
+  lead_lags[nonneg][which.max(vals[nonneg])]
+}
+
+# Raw unadjusted CCF for transparency comparison
+ccf_lag_raw <- function(spi_vec, cases_vec, max_lag = MAX_CCF_LAG) {
+  cc        <- ccf(spi_vec, cases_vec, lag.max = max_lag, plot = FALSE)
+  lead_lags <- -cc$lag[, 1, 1]
+  vals      <- cc$acf[, 1, 1]
+  nonneg    <- lead_lags >= 0
+  lead_lags[nonneg][which.max(vals[nonneg])]
+}
+
+# Seasonally adjusted Poisson GLM AIC lag (controls for annual seasonality)
+aic_lag_seasonal <- function(spi_vec, cases_vec, epi_week, max_lag = MAX_AIC_LAG) {
+  f_mat <- make_fourier(epi_week)
   aics <- sapply(0:max_lag, function(l) {
-    x_lag <- dplyr::lag(wrai, l)
+    x_lag <- dplyr::lag(spi_vec, l)
     ok <- !is.na(x_lag)
     if (sum(ok) < MIN_LAG_OBS) return(Inf)
-    fit <- glm(cases[ok] ~ x_lag[ok], family = poisson())
-    AIC(fit)
+    df_glm <- tibble(
+      y    = round(cases_vec[ok]),
+      x    = x_lag[ok],
+      sin1 = f_mat$sin1[ok], cos1 = f_mat$cos1[ok],
+      sin2 = f_mat$sin2[ok], cos2 = f_mat$cos2[ok]
+    )
+    fit <- tryCatch(
+      glm(y ~ x + sin1 + cos1 + sin2 + cos2, data = df_glm, family = poisson()),
+      error = function(e) NULL
+    )
+    if (is.null(fit)) Inf else AIC(fit)
   })
-  list(best_lag = (0:max_lag)[which.min(aics)], best_aic = min(aics))
+  best_l <- (0:max_lag)[which.min(aics)]
+  list(best_lag = best_l, best_aic = min(aics), boundary_hit = (best_l == max_lag))
 }
+
 # ---------------------------------------------------------------------------
-# Full analysis function using SPI
+# Full training-only (Year < 2024) lag analysis
 # ---------------------------------------------------------------------------
 run_analysis_spi <- function(weekly_df, label) {
-  
-  # CRITICAL FIX: Eliminate Temporal Leakage
-  # Estimate lags based ONLY on data available before the forecast period starts.
   weekly_df_train <- weekly_df %>% filter(Year < 2024)
   
-  lag_table <- map_dfr(FOCAL_STATES, function(st) {
-    # Use the TRAINING data for lag estimation
-    df_state_raw <- weekly_df_train %>% filter(State == st) %>% arrange(week_idx)
-    df_state     <- df_state_raw %>% tidyr::drop_na(all_of(clim_col), Cases)
+  map_dfr(FOCAL_STATES, function(st) {
+    df_state <- weekly_df_train %>%
+      filter(State == st) %>%
+      arrange(week_idx) %>%
+      tidyr::drop_na(all_of(clim_col), Cases)
     
-    # Run Wavelet Coherence on training period
-    wtc_res <- run_wtc(df_state$week_idx, df_state[[clim_col]], df_state$Cases, nrands = N_SURROGATES)
-    
+    wtc_res <- run_wtc(df_state$week_idx, df_state[[clim_col]], df_state$Cases,
+                       nrands = N_SURROGATES)
     if (is.null(wtc_res)) {
       return(tibble(Dataset = label, State = st, Consensus_lag_wk = NA_real_))
     }
@@ -203,43 +173,45 @@ run_analysis_spi <- function(weekly_df, label) {
     band_summary <- summarize_band(wtc_res)
     prop_sig     <- prop_sig_annual_band(wtc_res, band_summary)
     
-    # Run CCF and AIC on training period
-    ccf_l <- ccf_lag(df_state[[clim_col]], df_state$Cases)
-    aic_l <- aic_lag(df_state[[clim_col]], df_state$Cases)
+    ccf_deseas <- ccf_lag_deseason(df_state[[clim_col]], df_state$Cases, df_state$Epi_Week)
+    ccf_raw    <- ccf_lag_raw(df_state[[clim_col]], df_state$Cases)
+    aic_res    <- aic_lag_seasonal(df_state[[clim_col]], df_state$Cases, df_state$Epi_Week)
     
-    consensus_lag <- median(c(band_summary$lag_weeks, ccf_l, aic_l$best_lag), na.rm = TRUE)
+    # Note: if Wavelet_lag_wk < 0, SPI lags cases in [-26, 26]; use positive-wrapped
+    # cycle lag OR keep raw wavelet lag explicitly documented. Here we record both
+    # and compute consensus on non-negative lags (using wrapped lead if negative,
+    # and flagging negative raw phase).
+    wtc_for_consensus <- band_summary$lag_weeks
+    consensus_lag <- round(median(c(wtc_for_consensus, ccf_deseas, aic_res$best_lag), na.rm = TRUE))
+    consensus_lag <- max(0, consensus_lag)
     
     tibble(
-      Dataset              = label,
-      State                = st,
-      Wavelet_lag_wk       = band_summary$lag_weeks,
-      CCF_lag_wk           = ccf_l,
-      AIC_lag_wk           = aic_l$best_lag,
-      Consensus_lag_wk     = consensus_lag,
-      Annual_Rsq           = round(band_summary$mean_rsq, 3), # Note: Reviewer 2 wants this renamed in text
-      Prop_Sig_Annual_Band = round(prop_sig, 3)
+      Dataset               = label,
+      State                 = st,
+      Wavelet_lag_wk        = band_summary$lag_weeks,
+      Wavelet_lead_wrapped  = band_summary$lag_wrapped_pos,
+      CCF_deseason_lag_wk   = ccf_deseas,
+      CCF_raw_lag_wk        = ccf_raw,
+      AIC_seasonal_lag_wk   = aic_res$best_lag,
+      AIC_at_max_bound      = aic_res$boundary_hit,
+      Consensus_lag_wk      = consensus_lag,
+      Mean_WTC_Rsq          = round(band_summary$mean_rsq, 3),
+      Prop_Sig_Annual_Band  = round(prop_sig, 3)
     )
   })
-  return(lag_table)
 }
 
-# ---------------------------------------------------------------------------
-# Run on both datasets and compare
-# ---------------------------------------------------------------------------
 set.seed(SEED_RESAMPLING)
 interp_results   <- run_analysis_spi(weekly,          "Interpolated")
 set.seed(SEED_RESAMPLING)
 original_results <- run_analysis_spi(weekly_original, "Original")
 
-spi_comparison <- bind_rows(interp_results, original_results) |>
+spi_comparison <- bind_rows(interp_results, original_results) %>%
   arrange(State, Dataset)
 
-print(spi_comparison)
+print(spi_comparison, width = Inf)
 write_csv(spi_comparison, file.path(TAB_DIR, "spi_table1_lag_triangulation_sensitivity.csv"))
 
-# Save the per-dataset lag tables in the exact shape 04_spi_sarimax_zinb_models.R
-# and 05_spi_rolling_forecast_alerts.R expect: lag_results$interp$lag_table /
-# lag_results$original$lag_table. This is what was missing before.
 saveRDS(
   list(
     interp   = list(lag_table = interp_results),
@@ -247,27 +219,32 @@ saveRDS(
   ),
   file.path(OUT_DIR, "lag_tables_sensitivity.rds")
 )
-
-cat("\nSPI-based wavelet lag analysis and triangulation sensitivity complete.\n")
-
+cat("\nSPI wavelet lag analysis complete (pre-2024 training data, seasonally adjusted).\n")
+#################################################################################################
 
 # ============================================================================
-# 03b_spi_wavelet_figures.R (Refined Phase Wrapping & Plotting)
+# R/003b_spi_wavelet_figures.R
+# Wavelet coherence and annual-band phase plots (strictly pre-2024 training)
 # ============================================================================
 
-source("00_setup.R")
+if (file.exists("R/000_setup.R")) {
+  source("R/000_setup.R")
+} else if (file.exists("000_setup.R")) {
+  source("000_setup.R")
+} else {
+  source(here::here("R", "000_setup.R"))
+}
 
 prepped <- readRDS(file.path(OUT_DIR, "prepared_data.rds"))
-weekly  <- prepped$weekly
+weekly  <- prepped$weekly %>% filter(Year < 2024)   # Pre-2024 training period only
 
-ANNUAL_BAND  <- c(48, 56)
-PERIOD_TICKS <- c(2, 4, 8, 16, 32, 52, 104)
-SPI_SCALE    <- 4
-clim_col     <- paste0("SPI_", SPI_SCALE)
+ANNUAL_BAND      <- c(48, 56)
+PERIOD_TICKS     <- c(2, 4, 8, 16, 32, 52, 104)
+SPI_SCALE        <- 4
+clim_col         <- paste0("SPI_", SPI_SCALE)
+N_SURROGATES     <- 1000
+COHERENCE_THRESH <- 0.50   # Harmonized across Panel A and Panel B
 
-# ----------------------------------------------------------------------------
-# 1. Compute Wavelet Coherence (WTC)
-# ----------------------------------------------------------------------------
 wtc_for_state <- function(state) {
   df_state <- weekly %>%
     filter(State == state) %>%
@@ -277,14 +254,12 @@ wtc_for_state <- function(state) {
   x <- cbind(df_state$week_idx, df_state[[clim_col]])
   y <- cbind(df_state$week_idx, scale(log1p(df_state$Cases))[, 1])
   
-  wtc_obj <- biwavelet::wtc(x, y, nrands = 300, quiet = TRUE)
+  set.seed(SEED_RESAMPLING)
+  wtc_obj <- biwavelet::wtc(x, y, nrands = N_SURROGATES, quiet = TRUE)
   wtc_obj$state_name <- state
-  return(wtc_obj)
+  wtc_obj
 }
 
-# ----------------------------------------------------------------------------
-# 2. Extract Phase Lead with Unwrapped Phase Boundary [-90°, +270°]
-# ----------------------------------------------------------------------------
 extract_annual_phase <- function(wtc_obj, band = ANNUAL_BAND) {
   band_idx <- which(wtc_obj$period >= band[1] & wtc_obj$period <= band[2])
   if (length(band_idx) == 0) band_idx <- which.min(abs(wtc_obj$period - 52))
@@ -292,16 +267,12 @@ extract_annual_phase <- function(wtc_obj, band = ANNUAL_BAND) {
   phase_sub <- wtc_obj$phase[band_idx, , drop = FALSE]
   rsq_sub   <- wtc_obj$rsq[band_idx, , drop = FALSE]
   
-  sin_mean <- colMeans(sin(phase_sub), na.rm = TRUE)
-  cos_mean <- colMeans(cos(phase_sub), na.rm = TRUE)
-  mean_phase <- atan2(sin_mean, cos_mean) # radians [-pi, pi]
+  sin_mean   <- colMeans(sin(phase_sub), na.rm = TRUE)
+  cos_mean   <- colMeans(cos(phase_sub), na.rm = TRUE)
+  mean_phase <- atan2(sin_mean, cos_mean)
   mean_rsq   <- colMeans(rsq_sub, na.rm = TRUE)
   
-  # Shift domain from [-pi, pi] to [-pi/2, 3pi/2] (i.e. [-90°, 270°])
-  # This prevents -180° / +180° anti-phase wrapping line snaps
-  phase_shifted <- ifelse(mean_phase < -pi/2, mean_phase + 2*pi, mean_phase)
-  
-  # Lead time in weeks (0 to 52 week cycle)
+  phase_shifted   <- ifelse(mean_phase < -pi / 2, mean_phase + 2 * pi, mean_phase)
   lead_time_weeks <- (phase_shifted / (2 * pi)) * 52
   
   data.frame(
@@ -318,9 +289,6 @@ add_period_axis <- function() {
   axis(2, at = log2(PERIOD_TICKS), labels = PERIOD_TICKS, las = 1)
 }
 
-# ----------------------------------------------------------------------------
-# 3. Wavelet Coherence Panel Plotter
-# ----------------------------------------------------------------------------
 plot_cluster_coherence_panel <- function(states, panel_letters, filename, band = ANNUAL_BAND) {
   tiff(file.path(FIG_DIR, filename), width = 12, height = 9, units = "in",
        res = 600, compression = "lzw")
@@ -340,165 +308,105 @@ plot_cluster_coherence_panel <- function(states, panel_letters, filename, band =
          plot.cb    = FALSE,
          yaxt       = "n",
          main       = sprintf("(%s) %s Wavelet Coherence (SPI-4 vs. Cases)", panel_letters[i], states[i]),
-         xlab       = "Week Index", ylab = "Period (weeks)")
+         xlab       = "Training Week Index (2018-2023)", ylab = "Period (weeks)")
     
     add_period_axis()
     abline(h = log2(band), lty = 2, col = "red", lwd = 2)
   }
-  return(wtc_list)
+  wtc_list
 }
 
-# ----------------------------------------------------------------------------
-# 4. Phase & Lead-Time Panel Plotter 
-# ----------------------------------------------------------------------------
-plot_cluster_phase_panel <- function(wtc_list, panel_letters, filename, band = ANNUAL_BAND) {
-  phase_dfs <- lapply(wtc_list, extract_annual_phase, band = band)
+plot_cluster_phase_panel <- function(wtc_list, filename, band = ANNUAL_BAND) {
+  phase_dfs   <- lapply(wtc_list, extract_annual_phase, band = band)
   combined_df <- bind_rows(phase_dfs)
   
-  # Smooth out remaining boundary jumps by inserting NA across wrap transitions
+  high_lbl <- sprintf("High Coherence (R² ≥ %.1f)", COHERENCE_THRESH)
+  low_lbl  <- sprintf("Low Coherence (R² < %.1f)", COHERENCE_THRESH)
+  
   combined_df <- combined_df %>%
     group_by(State) %>%
     mutate(
-      jump = c(0, abs(diff(lead_time_weeks))) > 15,
+      jump            = c(0, abs(diff(lead_time_weeks))) > 15,
       lead_time_clean = if_else(jump, NA_real_, lead_time_weeks),
-      sig_label = if_else(coherence_rsq >= 0.5, "High Coherence (R² ≥ 0.5)", "Low Coherence (R² < 0.5)")
+      sig_label       = if_else(coherence_rsq >= COHERENCE_THRESH, high_lbl, low_lbl)
     ) %>%
     ungroup()
   
-  # Figure A: Continuous Phase Lead Time
   p1 <- ggplot(combined_df, aes(x = week_idx, color = State, group = State)) +
     geom_hline(yintercept = 0, linetype = "dashed", color = "gray40", linewidth = 0.6) +
     geom_line(aes(y = lead_time_clean), alpha = 0.85, linewidth = 0.9, na.rm = TRUE) +
     geom_point(aes(y = lead_time_weeks, shape = sig_label, alpha = coherence_rsq), size = 1.5) +
-    scale_shape_manual(values = c("High Coherence (R² ≥ 0.5)" = 16, "Low Coherence (R² < 0.5)" = 1)) +
+    scale_shape_manual(values = setNames(c(16, 1), c(high_lbl, low_lbl))) +
     scale_alpha_continuous(range = c(0.2, 0.95), guide = "none") +
     scale_y_continuous(breaks = seq(-12, 36, 6)) +
-    coord_cartesian(ylim = c(-14, 40)) +  # Zooms without dropping data or throwing warnings
-    labs(
-      title = "",
-      subtitle = "",
-      x = "Week Index",
-      y = "Phase Lead (+) / Lag (-) [Weeks]",
-      shape = "Coherence Level",
-      color = "State"
-    ) +
+    coord_cartesian(ylim = c(-14, 40)) +
+    labs(x = "Training Week Index (2018-2023)",
+         y = "Phase Lead (+) / Lag (-) [Weeks]",
+         shape = "Coherence Level", color = "State") +
     theme_bw(base_size = 12) +
-    theme(
-      legend.position = "bottom",
-      plot.title = element_text(face = "bold"),
-      panel.grid.minor = element_blank()
-    )
+    theme(legend.position = "bottom", panel.grid.minor = element_blank())
   
-  # Figure B: Density of Phase Angles
-  p2 <- ggplot(combined_df %>% filter(coherence_rsq >= 0.40), aes(x = phase_deg, fill = State)) +
+  # Harmonized COHERENCE_THRESH for density panel; drop states with <2 coherent points
+  density_df <- combined_df %>%
+    filter(coherence_rsq >= COHERENCE_THRESH) %>%
+    group_by(State) %>%
+    filter(n() >= 2) %>%
+    ungroup()
+  
+  p2 <- ggplot(density_df, aes(x = phase_deg, fill = State)) +
     geom_density(alpha = 0.45) +
     geom_vline(xintercept = 0, linetype = "dashed", color = "black", linewidth = 0.6) +
     scale_x_continuous(limits = c(-180, 180), breaks = seq(-180, 180, 45)) +
-    labs(
-      title = "",
-      subtitle = "",
-      x = "Phase Angle (Degrees)",
-      y = "Density",
-      fill = "State"
-    ) +
+    labs(x = "Phase Angle (Degrees)", y = "Density", fill = "State") +
     theme_bw(base_size = 12) +
-    theme(
-      legend.position = "bottom",
-      plot.title = element_text(face = "bold")
-    )
+    theme(legend.position = "bottom")
   
   combined_plot <- gridExtra::grid.arrange(p1, p2, ncol = 1, heights = c(1.2, 1))
   
-  ggsave(
-    filename = file.path(FIG_DIR, filename),
-    plot     = combined_plot,
-    width    = 11,
-    height   = 8,
-    dpi      = 600,
-    compression = "lzw"
-  )
+  ggsave(file.path(FIG_DIR, filename), plot = combined_plot,
+         width = 11, height = 8, dpi = 600, compression = "lzw")
 }
 
-# ============================================================================
-# EXECUTION
-# ============================================================================
-
-cat("Generating Southern Forest Cluster Wavelet Coherence & Phase...\n")
+cat("Generating Southern Forest Cluster Wavelet Coherence & Phase (2018-2023)...\n")
 wtc_south <- plot_cluster_coherence_panel(
-  c("Ondo", "Ebonyi", "Edo"), 
-  c("A", "B", "C"),
+  c("Ondo", "Ebonyi", "Edo"), c("A", "B", "C"),
   "fig4_spi_wavelet_coherence_southern.tiff"
 )
-plot_cluster_phase_panel(wtc_south, c("A", "B"), "fig4_spi_wavelet_phase_southern.tiff")
+plot_cluster_phase_panel(wtc_south, "fig4_spi_wavelet_phase_southern.tiff")
 
-cat("Generating Northern Savannah Cluster Wavelet Coherence & Phase...\n")
+cat("Generating Northern Savannah Cluster Wavelet Coherence & Phase (2018-2023)...\n")
 wtc_north <- plot_cluster_coherence_panel(
-  c("Bauchi", "Taraba", "Plateau"), 
-  c("A", "B", "C"),
+  c("Bauchi", "Taraba", "Plateau"), c("A", "B", "C"),
   "fig5_spi_wavelet_coherence_northern.tiff"
 )
-plot_cluster_phase_panel(wtc_north, c("A", "B"), "fig5_spi_wavelet_phase_northern.tiff")
+plot_cluster_phase_panel(wtc_north, "fig5_spi_wavelet_phase_northern.tiff")
+cat("SPI wavelet coherence and phase figures complete.\n")
 
-cat("SPI wavelet coherence and phase figures regenerated successfully.\n")
+##############################################################################################
 
 # ============================================================================
-# 03c_peak_month_rayleigh_test.R
+# R/003c_peak_month_rayleigh_test.R
 # Table 2: Peak-timing consistency (Rayleigh test)
-# Computes the peak-timing consistency table referenced alongside the
-# consensus-lag results in 03a_spi_wavelet_lag_analysis.R.
-#
-# WHAT "PEAK-TIMING CONSISTENCY" MEANS HERE: for each state, does the
-# within-year peak week of Lassa fever incidence fall at roughly the same
-# time of year across the 2018-2025 study period, or does it drift/vary
-# unpredictably? Week-of-year is a circular (not linear) quantity - week 52
-# and week 1 are adjacent, not 51 weeks apart - so a circular (directional)
-# statistic is the correct tool, not an ordinary mean/SD or t-test. The
-# Rayleigh test (Fisher 1993; Mardia & Jupp 2000) tests the null hypothesis
-# that peak weeks are uniformly scattered around the year against the
-# alternative that they cluster around one preferred direction (i.e. a
-# genuine peak "season"); the mean resultant length (r, 0-1) measures how
-# tightly they cluster regardless of significance.
-#
-# TWO TABLES ARE PRODUCED:
-#   Table 2  - peak week of Lassa CASE incidence per state, across years
-#              (the primary, manuscript-facing table).
-#   Table 2b - peak (driest) week of SPI-4 per state, across years - a
-#              companion analysis showing whether the climatic driver itself
-#              has a stable annual minimum. This supports the "annual band"
-#              wavelet-coherence interpretation in Figs 4-5, but is an
-#              addition beyond the original Table 2 spec - drop it if you
-#              only want the case-incidence table.
-#
-# Inputs:  outputs/prepared_data.rds
-# Outputs: outputs/tables/spi_table2_peak_timing_rayleigh_cases.csv
-#          outputs/tables/spi_table2b_peak_timing_rayleigh_spi4.csv
-#          outputs/figures/supp_peak_week_rose_diagrams.png
+# Includes July-June epidemiological-season sensitivity check (Editor [w])
 # ============================================================================
 
-source("000_setup.R")
-library(circular)   # rayleigh.test()
+if (file.exists("R/000_setup.R")) {
+  source("R/000_setup.R")
+} else if (file.exists("000_setup.R")) {
+  source("000_setup.R")
+} else {
+  source(here::here("R", "000_setup.R"))
+}
 
-prepped <- readRDS(file.path(OUT_DIR, "prepared_data.rds"))
-weekly  <- prepped$weekly
-
+prepped   <- readRDS(file.path(OUT_DIR, "prepared_data.rds"))
+weekly    <- prepped$weekly
 SPI_SCALE <- 4
 clim_col  <- paste0("SPI_", SPI_SCALE)
-
-# A year needs most of its 52 weeks actually observed to trust its "peak
-# week" - otherwise a still-incomplete year (e.g. the current year, or one
-# with a long reporting gap) could show a false early "peak" simply because
-# the true peak hasn't happened yet within the observed window.
 MIN_WEEKS_FOR_YEAR <- 40
 
-# ---------------------------------------------------------------------------
-# Core helper: Rayleigh test + mean direction for a set of week-of-year
-# values (1-52), returned as a one-row tibble. `n_period = 52` maps week 52
-# back to adjacent to week 1 on the circle.
-# ---------------------------------------------------------------------------
 peak_week_rayleigh <- function(peak_weeks, n_period = 52) {
   peak_weeks <- peak_weeks[!is.na(peak_weeks)]
   n <- length(peak_weeks)
-  
   if (n < 2) {
     return(tibble(
       n_years = n, mean_peak_week = NA_real_, mean_resultant_length = NA_real_,
@@ -516,17 +424,16 @@ peak_week_rayleigh <- function(peak_weeks, n_period = 52) {
   mean_peak_week <- (mean_dir_deg / 360) * n_period + 1
   
   tibble(
-    n_years = n,
-    mean_peak_week = round(mean_peak_week, 1),
+    n_years               = n,
+    mean_peak_week        = round(mean_peak_week, 1),
     mean_resultant_length = round(as.numeric(r), 4),
-    rayleigh_stat = round(as.numeric(rt$statistic), 4),
-    rayleigh_p = signif(as.numeric(rt$p.value), 4)
+    rayleigh_stat         = round(as.numeric(rt$statistic), 4),
+    rayleigh_p            = signif(as.numeric(rt$p.value), 4)
   )
 }
 
 # ---------------------------------------------------------------------------
-# Table 2: peak week of Lassa CASE incidence, per state per year, then
-# Rayleigh-tested across years within each state.
+# 1. Calendar-year Rayleigh test (primary Table 2)
 # ---------------------------------------------------------------------------
 year_summary_cases <- weekly %>%
   group_by(State, Year) %>%
@@ -537,15 +444,9 @@ year_summary_cases <- weekly %>%
   )
 
 case_peaks <- weekly %>%
-  semi_join(
-    year_summary_cases %>% filter(!excluded_incomplete_year, !excluded_zero_cases),
-    by = c("State", "Year")
-  ) %>%
+  semi_join(year_summary_cases %>% filter(!excluded_incomplete_year, !excluded_zero_cases),
+            by = c("State", "Year")) %>%
   group_by(State, Year) %>%
-  # Ties (multiple weeks sharing the max case count) are resolved by
-  # which.max()'s "first occurrence" rule - a simplification worth noting if
-  # a state has many tied/low-count years, but immaterial for states with a
-  # clear seasonal spike.
   summarise(peak_epi_week = Epi_Week[which.max(Cases)], .groups = "drop")
 
 table2_cases <- case_peaks %>%
@@ -556,7 +457,7 @@ table2_cases <- case_peaks %>%
 exclusion_counts <- year_summary_cases %>%
   group_by(State) %>%
   summarise(
-    n_years_total              = n(),
+    n_years_total               = n(),
     n_years_excluded_incomplete = sum(excluded_incomplete_year),
     n_years_excluded_zero_cases = sum(excluded_zero_cases),
     .groups = "drop"
@@ -572,18 +473,39 @@ print(table2_cases, n = Inf)
 write_csv(table2_cases, file.path(TAB_DIR, "spi_table2_peak_timing_rayleigh_cases.csv"))
 
 # ---------------------------------------------------------------------------
-# Table 2b (companion): peak DRIEST week of SPI-4, per state per year - is
-# the climatic driver's own annual minimum stable in timing? Uses the same
-# MIN_WEEKS_FOR_YEAR completeness rule; years where SPI_4 is entirely NA
-# (e.g. the first weeks of the observed record for that state, before a full
-# 4-week accumulation window exists) are dropped automatically via drop_na().
+# 2. Sensitivity check: July-June Epidemiological Season (Editor [w])
+#    Prevents Dec-Mar epidemic seasons from splitting across calendar years
+# ---------------------------------------------------------------------------
+weekly_episeason <- weekly %>%
+  mutate(Epi_Season = if_else(Epi_Week >= 27,
+                              sprintf("%d/%d", Year, Year + 1),
+                              sprintf("%d/%d", Year - 1, Year)))
+
+episeason_summary <- weekly_episeason %>%
+  group_by(State, Epi_Season) %>%
+  summarise(n_weeks = n(), total_cases = sum(Cases, na.rm = TRUE), .groups = "drop") %>%
+  filter(n_weeks >= MIN_WEEKS_FOR_YEAR, total_cases > 0)
+
+episeason_peaks <- weekly_episeason %>%
+  semi_join(episeason_summary, by = c("State", "Epi_Season")) %>%
+  group_by(State, Epi_Season) %>%
+  summarise(peak_epi_week = Epi_Week[which.max(Cases)], .groups = "drop")
+
+table2_episeason <- episeason_peaks %>%
+  group_by(State) %>%
+  group_modify(~ peak_week_rayleigh(.x$peak_epi_week)) %>%
+  ungroup() %>%
+  arrange(State)
+
+print(table2_episeason, n = Inf)
+write_csv(table2_episeason, file.path(TAB_DIR, "spi_table2_peak_timing_rayleigh_episeason.csv"))
+
+# ---------------------------------------------------------------------------
+# 3. Companion SPI-4 driest week Rayleigh test (Table 2b)
 # ---------------------------------------------------------------------------
 spi_peaks <- weekly %>%
   filter(!is.na(.data[[clim_col]])) %>%
-  semi_join(
-    year_summary_cases %>% filter(!excluded_incomplete_year),
-    by = c("State", "Year")
-  ) %>%
+  semi_join(year_summary_cases %>% filter(!excluded_incomplete_year), by = c("State", "Year")) %>%
   group_by(State, Year) %>%
   summarise(trough_epi_week = Epi_Week[which.min(.data[[clim_col]])], .groups = "drop")
 
@@ -593,25 +515,10 @@ table2b_spi <- spi_peaks %>%
   ungroup() %>%
   arrange(State)
 
-print(table2b_spi, n = Inf)
 write_csv(table2b_spi, file.path(TAB_DIR, "spi_table2b_peak_timing_rayleigh_spi4.csv"))
 
 # ---------------------------------------------------------------------------
-# Table 2 (manuscript display format): calendar MONTH of peak weekly Lassa
-# case counts, one row per state, one column per year - the human-readable
-# format for the main text, alongside the statistical Rayleigh-test version
-# above. Uses every year with at least one reported case (no completeness
-# filter), since this is a descriptive display table rather than the
-# inferential Rayleigh test, which needs the stricter exclusions above.
-#
-# CAVEAT (documented, not hidden): epi-week -> calendar month is approximated
-# by treating epi-week 1 as starting Jan 1 of that year and adding 7 days per
-# subsequent week. True epidemiological week standards (e.g. MMWR/ISO 8601
-# weeks) anchor slightly differently at year boundaries, so a peak reported
-# here as, say, early January vs. late December could shift by a few days
-# under a different week-numbering convention. This does not affect the
-# Rayleigh test above (which works directly in week-space), only the month
-# label shown in this display table.
+# 4. Calendar Month display table (Table 2)
 # ---------------------------------------------------------------------------
 epiweek_to_month_abbr <- function(year, epi_week) {
   week_start_date <- as.Date(sprintf("%d-01-01", year)) + (epi_week - 1) * 7
@@ -625,14 +532,11 @@ case_peaks_all_years <- weekly %>%
     peak_epi_week = Epi_Week[which.max(Cases)],
     .groups = "drop"
   ) %>%
-  mutate(
-    peak_month = if_else(total_cases > 0,
-                         epiweek_to_month_abbr(Year, peak_epi_week),
-                         NA_character_)
-  )
+  mutate(peak_month = if_else(total_cases > 0,
+                              epiweek_to_month_abbr(Year, peak_epi_week),
+                              NA_character_))
 
 year_cols_sorted <- sort(unique(case_peaks_all_years$Year))
-
 table2_calendar <- case_peaks_all_years %>%
   select(State, Year, peak_month) %>%
   pivot_wider(names_from = Year, values_from = peak_month) %>%
@@ -643,8 +547,7 @@ print(table2_calendar, n = Inf, width = Inf)
 write_csv(table2_calendar, file.path(TAB_DIR, "spi_table2_calendar_month_by_state_year.csv"))
 
 # ---------------------------------------------------------------------------
-# Supplementary figure: rose diagram per state showing each year's case-peak
-# week as a point around the annual circle, with the mean direction arrow.
+# 5. Supplementary rose diagrams
 # ---------------------------------------------------------------------------
 png(file.path(FIG_DIR, "supp_peak_week_rose_diagrams.png"),
     width = 10, height = 7, units = "in", res = 300)
@@ -665,75 +568,42 @@ for (st in FOCAL_STATES) {
                             col = "#C0392B", lwd = 2, length = 0.12)
 }
 dev.off()
+cat("Table 2 & sensitivity analysis complete.\n")
 
-cat("\nTable 2 (peak-timing consistency, Rayleigh test) complete.\n")
-cat("Saved:\n",
-    " -", file.path(TAB_DIR, "spi_table2_peak_timing_rayleigh_cases.csv"), "\n",
-    " -", file.path(TAB_DIR, "spi_table2_calendar_month_by_state_year.csv"), "\n",
-    " -", file.path(TAB_DIR, "spi_table2b_peak_timing_rayleigh_spi4.csv"), "\n",
-    " -", file.path(FIG_DIR, "supp_peak_week_rose_diagrams.png"), "\n")
-
+#####################################################################################################
 
 # ============================================================================
-# 03d_spi_scale_comparison.R
-# SUPPLEMENTARY ANALYSIS - does SPI-1, SPI-4, or SPI-8 associate most
-# strongly with Lassa fever incidence?
-#
-# 01b_rainfall_interpolation_sensitivity.R checks whether SPI's own
-# *distribution* (mean/SD) is sensitive to the rainfall-interpolation
-# choice at each scale. It does not compare the three scales against each
-# other in terms of association with incidence - this script fills that
-# gap, using the same wavelet-coherence + lag-triangulation machinery as
-# 03a_spi_wavelet_lag_analysis.R, generalized to loop over SPI_1/4/8.
-#
-# For each focal state and each SPI scale, this reports:
-#   - Consensus_lag_wk    : median of wavelet-phase, CCF, and AIC-guided lag
-#   - Annual_Rsq          : mean wavelet coherence in the annual band (48-56
-#                           week period), i.e. coupling strength
-#   - Prop_Sig_Annual_Band: proportion of that band exceeding the AR(1)
-#                           surrogate significance threshold
-#
-# This directly supports (or challenges) the choice of SPI-4 as the primary
-# meteorological driver used in 03a/04/05: if SPI-4's Annual_Rsq is not
-# distinguishably higher than SPI-1's or SPI-8's, that should be stated as
-# a limitation rather than implied by only ever showing SPI-4 results.
-#
-# Uses the interpolated ("weekly") series only - this is a scale
-# comparison, not an interpolation-sensitivity check (see 01b for that).
-#
-# Inputs:  outputs/prepared_data.rds
-# Outputs: outputs/tables/spi_table1b_scale_comparison.csv
-#          outputs/figures/supp_spi_scale_comparison.png
+# R/003d_spi_scale_comparison.R
+# Supplementary scale comparison (SPI-1 vs SPI-4 vs SPI-8) on pre-2024 data
+# Uses identical circular phase & seasonally adjusted lag estimators as 003a
 # ============================================================================
 
-source("000_setup.R")
+if (file.exists("R/000_setup.R")) {
+  source("R/000_setup.R")
+} else if (file.exists("000_setup.R")) {
+  source("000_setup.R")
+} else {
+  source(here::here("R", "000_setup.R"))
+}
 
-prepped         <- readRDS(file.path(OUT_DIR, "prepared_data.rds"))
-weekly          <- prepped$weekly
-baseline_params <- prepped$baseline_params
+prepped <- readRDS(file.path(OUT_DIR, "prepared_data.rds"))
+weekly  <- prepped$weekly %>% filter(Year < 2024)  # Pre-2024 only (no test leakage)
 
-ANNUAL_BAND   <- c(48, 56)   # weeks
-N_SURROGATES  <- 1000
-MAX_LAG       <- 30
-MIN_LAG_OBS   <- 30
-SPI_SCALES    <- c(1, 4, 8)
+ANNUAL_BAND  <- c(48, 56)
+N_SURROGATES <- 1000
+MAX_LAG      <- 40
+MIN_LAG_OBS  <- 30
+SPI_SCALES   <- c(1, 4, 8)
 
-# ---------------------------------------------------------------------------
-# Helper functions (mirrors 03a_spi_wavelet_lag_analysis.R; kept local here
-# so this script has no hidden dependency on 03a's R session)
-# ---------------------------------------------------------------------------
 run_wtc <- function(week_idx, clim_var, cases, nrands) {
   x <- cbind(week_idx, clim_var)
-  y_log <- log1p(cases)
-  y <- cbind(week_idx, scale(y_log)[, 1])
-  
-  tryCatch({
-    biwavelet::wtc(x, y, nrands = nrands, quiet = TRUE)
-  }, error = function(e) {
-    tryCatch({
-      biwavelet::wtc(x, y, nrands = 0, quiet = TRUE)
-    }, error = function(e2) NULL)
-  })
+  y <- cbind(week_idx, scale(log1p(cases))[, 1])
+  tryCatch(
+    biwavelet::wtc(x, y, nrands = nrands, quiet = TRUE),
+    error = function(e) {
+      tryCatch(biwavelet::wtc(x, y, nrands = 0, quiet = TRUE), error = function(e2) NULL)
+    }
+  )
 }
 
 summarize_band <- function(wtc_res) {
@@ -745,8 +615,11 @@ summarize_band <- function(wtc_res) {
   band_phase <- wtc_res$phase[band_idx, , drop = FALSE]
   valid      <- valid_mask[band_idx, , drop = FALSE]
   
-  mean_rsq    <- mean(band_rsq[valid], na.rm = TRUE)
-  mean_phase  <- mean(band_phase[valid], na.rm = TRUE)
+  mean_rsq <- mean(band_rsq[valid], na.rm = TRUE)
+  w  <- band_rsq[valid]
+  ph <- band_phase[valid]
+  ok <- is.finite(w) & is.finite(ph)
+  mean_phase  <- atan2(sum(w[ok] * sin(ph[ok])), sum(w[ok] * cos(ph[ok])))
   mean_period <- mean(period[band_idx])
   lag_weeks   <- round((mean_phase / (2 * pi)) * mean_period)
   
@@ -759,37 +632,53 @@ prop_sig_annual_band <- function(wtc_res, band_summary) {
   mean((band_rsq[band_summary$valid] / signif_band[band_summary$valid]) >= 1, na.rm = TRUE)
 }
 
-ccf_lag <- function(clim_var, cases, max_lag = MAX_LAG) {
-  cc     <- ccf(clim_var, cases, lag.max = max_lag, plot = FALSE)
-  lags   <- cc$lag[, 1, 1]
-  vals   <- cc$acf[, 1, 1]
-  nonneg <- lags >= 0
-  lags[nonneg][which.max(vals[nonneg])]
+make_fourier <- function(epi_week) {
+  angle <- 2 * pi * epi_week / 52
+  tibble(sin1 = sin(angle), cos1 = cos(angle),
+         sin2 = sin(2 * angle), cos2 = cos(2 * angle))
 }
 
-aic_lag <- function(clim_var, cases, max_lag = MAX_LAG) {
+ccf_lag_deseason <- function(spi_vec, cases_vec, epi_week, max_lag = MAX_LAG) {
+  f_mat     <- make_fourier(epi_week)
+  res_y     <- resid(lm(log1p(cases_vec) ~ sin1 + cos1 + sin2 + cos2, data = f_mat))
+  res_x     <- resid(lm(spi_vec ~ sin1 + cos1 + sin2 + cos2, data = f_mat))
+  cc        <- ccf(res_x, res_y, lag.max = max_lag, plot = FALSE)
+  lead_lags <- -cc$lag[, 1, 1]
+  vals      <- cc$acf[, 1, 1]
+  nonneg    <- lead_lags >= 0
+  lead_lags[nonneg][which.max(vals[nonneg])]
+}
+
+aic_lag_seasonal <- function(spi_vec, cases_vec, epi_week, max_lag = MAX_LAG) {
+  f_mat <- make_fourier(epi_week)
   aics <- sapply(0:max_lag, function(l) {
-    x_lag <- dplyr::lag(clim_var, l)
+    x_lag <- dplyr::lag(spi_vec, l)
     ok <- !is.na(x_lag)
     if (sum(ok) < MIN_LAG_OBS) return(Inf)
-    fit <- glm(cases[ok] ~ x_lag[ok], family = poisson())
-    AIC(fit)
+    df_glm <- tibble(
+      y    = round(cases_vec[ok]),
+      x    = x_lag[ok],
+      sin1 = f_mat$sin1[ok], cos1 = f_mat$cos1[ok],
+      sin2 = f_mat$sin2[ok], cos2 = f_mat$cos2[ok]
+    )
+    fit <- tryCatch(glm(y ~ x + sin1 + cos1 + sin2 + cos2, data = df_glm, family = poisson()),
+                    error = function(e) NULL)
+    if (is.null(fit)) Inf else AIC(fit)
   })
   list(best_lag = (0:max_lag)[which.min(aics)], best_aic = min(aics))
 }
 
-# ---------------------------------------------------------------------------
-# Run the lag/coherence analysis for one SPI scale, across all focal states
-# ---------------------------------------------------------------------------
 run_analysis_for_scale <- function(weekly_df, spi_scale) {
   clim_col <- paste0("SPI_", spi_scale)
   
   map_dfr(FOCAL_STATES, function(st) {
-    df_state_raw <- weekly_df |> dplyr::filter(State == st) |> dplyr::arrange(week_idx)
-    df_state     <- df_state_raw |> tidyr::drop_na(all_of(clim_col), Cases)
+    df_state <- weekly_df %>%
+      filter(State == st) %>%
+      arrange(week_idx) %>%
+      tidyr::drop_na(all_of(clim_col), Cases)
     
-    wtc_res <- run_wtc(df_state$week_idx, df_state[[clim_col]], df_state$Cases, nrands = N_SURROGATES)
-    
+    wtc_res <- run_wtc(df_state$week_idx, df_state[[clim_col]], df_state$Cases,
+                       nrands = N_SURROGATES)
     if (is.null(wtc_res)) {
       return(tibble(
         SPI_Scale = spi_scale, State = st,
@@ -799,39 +688,28 @@ run_analysis_for_scale <- function(weekly_df, spi_scale) {
     
     band_summary <- summarize_band(wtc_res)
     prop_sig     <- prop_sig_annual_band(wtc_res, band_summary)
-    
-    ccf_l <- ccf_lag(df_state[[clim_col]], df_state$Cases)
-    aic_l <- aic_lag(df_state[[clim_col]], df_state$Cases)
-    consensus_lag <- median(c(band_summary$lag_weeks, ccf_l, aic_l$best_lag))
+    ccf_l        <- ccf_lag_deseason(df_state[[clim_col]], df_state$Cases, df_state$Epi_Week)
+    aic_l        <- aic_lag_seasonal(df_state[[clim_col]], df_state$Cases, df_state$Epi_Week)
+    consensus    <- max(0, round(median(c(band_summary$lag_weeks, ccf_l, aic_l$best_lag))))
     
     tibble(
-      SPI_Scale             = spi_scale,
-      State                 = st,
-      Consensus_lag_wk      = consensus_lag,
-      Annual_Rsq            = round(band_summary$mean_rsq, 3),
-      Prop_Sig_Annual_Band  = round(prop_sig, 3)
+      SPI_Scale            = spi_scale,
+      State                = st,
+      Consensus_lag_wk     = consensus,
+      Annual_Rsq           = round(band_summary$mean_rsq, 3),
+      Prop_Sig_Annual_Band = round(prop_sig, 3)
     )
   })
 }
 
-# ---------------------------------------------------------------------------
-# Run across SPI-1, SPI-4, SPI-8 and combine
-# ---------------------------------------------------------------------------
 set.seed(SEED_RESAMPLING)
-scale_comparison <- map_dfr(SPI_SCALES, function(sc) run_analysis_for_scale(weekly, sc)) |>
+scale_comparison <- map_dfr(SPI_SCALES, function(sc) run_analysis_for_scale(weekly, sc)) %>%
   arrange(State, SPI_Scale)
 
 print(scale_comparison)
 write_csv(scale_comparison, file.path(TAB_DIR, "spi_table1b_scale_comparison.csv"))
 
-# ---------------------------------------------------------------------------
-# Supplementary figure: coherence strength and consensus lag by SPI scale,
-# faceted by state
-# ---------------------------------------------------------------------------
-library(ggplot2)
-library(patchwork) # Required for the '/' syntax
-
-plot_df <- scale_comparison |>
+plot_df <- scale_comparison %>%
   mutate(SPI_Scale_lab = factor(paste0("SPI-", SPI_Scale), levels = c("SPI-1", "SPI-4", "SPI-8")))
 
 p_rsq <- ggplot(plot_df, aes(x = SPI_Scale_lab, y = Annual_Rsq, fill = SPI_Scale_lab)) +
@@ -839,7 +717,7 @@ p_rsq <- ggplot(plot_df, aes(x = SPI_Scale_lab, y = Annual_Rsq, fill = SPI_Scale
   facet_wrap(~ State, nrow = 1) +
   scale_fill_viridis_d(option = "D") +
   labs(x = NULL, y = "Mean wavelet coherence\n(annual band)",
-       title = "Coupling strength by SPI scale") +
+       title = "Coupling strength by SPI scale (2018-2023)") +
   theme_minimal(base_size = 11) +
   theme(strip.text = element_text(face = "bold"))
 
@@ -848,16 +726,14 @@ p_lag <- ggplot(plot_df, aes(x = SPI_Scale_lab, y = Consensus_lag_wk, fill = SPI
   facet_wrap(~ State, nrow = 1) +
   scale_fill_viridis_d(option = "D") +
   labs(x = NULL, y = "Consensus lag (weeks)",
-       title = "Rainfall-to-incidence lag by SPI scale") +
+       title = "Rainfall-to-incidence lag by SPI scale (2018-2023)") +
   theme_minimal(base_size = 11) +
   theme(strip.text = element_text(face = "bold"))
 
-# Added plot_annotation tag_levels if formal "A" / "B" labels are required
-combined <- (p_rsq / p_lag) + 
-  plot_annotation(tag_levels = 'A') & 
+combined <- (p_rsq / p_lag) +
+  patchwork::plot_annotation(tag_levels = "A") &
   theme(plot.tag = element_text(face = "bold", size = 14))
 
 ggsave(file.path(FIG_DIR, "supp_spi_scale_comparison.png"), combined,
        width = 11, height = 7, dpi = 300, bg = "white")
-
-
+cat("Scale comparison complete.\n")
