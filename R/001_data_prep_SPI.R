@@ -1,29 +1,27 @@
 # ============================================================================
-# 01a_data_prep_SPI.R
+# R/001_data_prep_SPI.R
 # Multi-Scale Standardized Precipitation Index (SPI-1, SPI-4, SPI-8) pipeline
-# SPI was computed following McKee et al. (1993), assuming positive rainfall
-# totals are Gamma distributed, with maximum likelihood parameter estimation
-# as recommended by Guttman (1999) and Stagge et al. (2015). The 2018-2023
-# period served as the climatological reference period for SPI
-# standardization. To increase the reference sample size to approximately
-# 42 observations while preserving seasonal homogeneity, a +/-3
-# epidemiological-week moving window was adopted.
-# Saves `baseline_params` into prepared_data.rds so that downstream scripts
-# (01b, 03a) can recompute SPI from the same fitted baseline without
-# re-running this script or refitting the Gamma distributions.
+# + Rainfall interpolation sensitivity check (formerly 01a + 01b)
+#
+# SPI follows McKee et al. (1993), Guttman (1999), and Stagge et al. (2015),
+# using a 2018-2023 climatological reference period (strictly pre-evaluation
+# to avoid 2024-2025 leakage) with a +/-3 epi-week moving window (~42 obs/wk)
+# and center-of-probability-mass zero handling (H(0) = q / 2).
 # ============================================================================
 
-source("000_setup.R")
+if (file.exists("R/000_setup.R")) {
+  source("R/000_setup.R")
+} else if (file.exists("000_setup.R")) {
+  source("000_setup.R")
+} else {
+  source(here::here("R", "000_setup.R"))
+}
 
 # ---------------------------------------------------------------------------
 # 1. Reshape wide weekly data into long State/Epi_Week/Year panel
 # ---------------------------------------------------------------------------
 weekly_data <- readxl::read_excel(WEEKLY_XLSX)
 glimpse(weekly_data)
-
-# Read annual data only once
-annual_data <- readxl::read_excel(ANNUAL_XLSX)
-glimpse(annual_data)
 
 cases_long <- weekly_data %>%
   dplyr::select(years, weeks, ends_with("_cases")) %>%
@@ -33,7 +31,7 @@ cases_long <- weekly_data %>%
 rain_long <- weekly_data %>%
   dplyr::select(years, weeks, ends_with("_rain_mm")) %>%
   pivot_longer(cols = ends_with("_rain_mm"), names_to = "State", values_to = "Rainfall_mm") %>%
-  mutate(State = str_to_title(str_remove(State, "_weekly_rain_mm")))
+  mutate(State = str_to_title(str_remove(State, "(_weekly)?_rain_mm")))
 
 weekly_raw <- cases_long %>%
   mutate(across(c(years, weeks), as.integer)) %>%
@@ -46,12 +44,63 @@ weekly_raw <- cases_long %>%
   filter(State %in% FOCAL_STATES) %>%
   arrange(State, Year, week_idx)
 
-# Check that all focal states are present
 missing_states <- setdiff(FOCAL_STATES, unique(weekly_raw$State))
 if (length(missing_states) > 0) {
   stop("The following focal states are missing from the weekly data: ",
        paste(missing_states, collapse = ", "))
 }
+
+# ---------------------------------------------------------------------------
+# 1b. Audit missingness & gap structure BEFORE imputation (Reviewer 1 #11)
+# ---------------------------------------------------------------------------
+audit_gaps <- function(x, max_gap = 3) {
+  is_na <- is.na(x)
+  n_na <- sum(is_na)
+  if (n_na == 0) {
+    return(tibble(
+      n_missing = 0L, max_gap_len = 0L,
+      n_short_gaps = 0L, n_weeks_short_interp = 0L,
+      n_long_gaps = 0L, n_weeks_long_zero = 0L
+    ))
+  }
+  r <- rle(is_na)
+  gap_lens <- r$lengths[r$values]
+  tibble(
+    n_missing            = as.integer(n_na),
+    max_gap_len          = as.integer(max(gap_lens)),
+    n_short_gaps         = as.integer(sum(gap_lens <= max_gap)),
+    n_weeks_short_interp = as.integer(sum(gap_lens[gap_lens <= max_gap])),
+    n_long_gaps          = as.integer(sum(gap_lens > max_gap)),
+    n_weeks_long_zero    = as.integer(sum(gap_lens[gap_lens > max_gap]))
+  )
+}
+
+missingness_summary <- weekly_raw %>%
+  group_by(State) %>%
+  arrange(Year, week_idx) %>%
+  summarise(
+    n_weeks = n(),
+    cases_audit = list(audit_gaps(Cases, max_gap = 3)),
+    n_missing_rain = sum(is.na(Rainfall_mm)),
+    pct_missing_rain = round(100 * n_missing_rain / n_weeks, 2),
+    max_rain_gap = if (all(!is.na(Rainfall_mm))) 0L else {
+      r <- rle(is.na(Rainfall_mm)); max(r$lengths[r$values])
+    },
+    .groups = "drop"
+  ) %>%
+  tidyr::unnest(cases_audit, names_sep = "_") %>%
+  mutate(pct_missing_cases = round(100 * cases_audit_n_missing / n_weeks, 2)) %>%
+  select(
+    State, n_weeks,
+    n_missing_cases = cases_audit_n_missing, pct_missing_cases,
+    max_case_gap = cases_audit_max_gap_len,
+    n_cases_short_interp = cases_audit_n_weeks_short_interp,
+    n_cases_long_zero = cases_audit_n_weeks_long_zero,
+    n_missing_rain, pct_missing_rain, max_rain_gap
+  )
+
+print(missingness_summary)
+write_csv(missingness_summary, file.path(TAB_DIR, "data_missingness_interpolation_summary.csv"))
 
 # ---------------------------------------------------------------------------
 # 2. Fill short case-reporting gaps (<=3 weeks, linear interpolation);
@@ -100,14 +149,14 @@ weekly <- weekly %>%
   ) %>%
   mutate(
     Rain_acc_1 = Rainfall_mm,
-    Rain_acc_4 = rollapply(Rainfall_mm, width = 4, FUN = sum, align = "right", fill = NA),
-    Rain_acc_8 = rollapply(Rainfall_mm, width = 8, FUN = sum, align = "right", fill = NA)
+    Rain_acc_4 = zoo::rollapply(Rainfall_mm, width = 4, FUN = sum, align = "right", fill = NA),
+    Rain_acc_8 = zoo::rollapply(Rainfall_mm, width = 8, FUN = sum, align = "right", fill = NA)
   ) %>%
   ungroup()
 
 # ---------------------------------------------------------------------------
 # 4. Precomputed Baseline Parameter Table (+/-3 Weeks / ~42 Observations Window)
-#    Includes Gamma MLE/MoM fitting and Anderson-Darling goodness-of-fit testing.
+#    Strictly restricted to 2018-2023 training period.
 # ---------------------------------------------------------------------------
 build_baseline_parameters <- function(df, scales = c(1, 4, 8), ref_start = 2018, ref_end = 2023) {
   ref_data <- df %>% filter(Year >= ref_start & Year <= ref_end)
@@ -138,7 +187,7 @@ build_baseline_parameters <- function(df, scales = c(1, 4, 8), ref_start = 2018,
           baseline_list[[idx]] <- tibble(
             State = st, Scale = sc, Epi_Week = w,
             shape = NA_real_, rate = NA_real_, q = NA_real_,
-            n_total = 0, n_zero = 0, method = "none",
+            n_total = 0L, n_zero = 0L, method = "none",
             ad_stat = NA_real_, ad_pval = NA_real_,
             empirical_fn = list(NULL)
           )
@@ -194,8 +243,8 @@ build_baseline_parameters <- function(df, scales = c(1, 4, 8), ref_start = 2018,
         baseline_list[[idx]] <- tibble(
           State = st, Scale = sc, Epi_Week = w,
           shape = shape_est, rate = rate_est, q = q_val,
-          n_total = n_total, n_zero = n_zeros, method = fit_method,
-          ad_stat = ad_stat, ad_pval = ad_pval,
+          n_total = as.integer(n_total), n_zero = as.integer(n_zeros),
+          method = fit_method, ad_stat = ad_stat, ad_pval = ad_pval,
           empirical_fn = list(emp_fn)
         )
         idx <- idx + 1
@@ -206,14 +255,12 @@ build_baseline_parameters <- function(df, scales = c(1, 4, 8), ref_start = 2018,
   bind_rows(baseline_list)
 }
 
-cat("\nBuilding baseline parameters with +/-3 week window...\n")
+cat("\nBuilding baseline parameters with +/-3 week window (2018-2023)...\n")
 baseline_params <- build_baseline_parameters(weekly)
 
-# Export parameter table without list columns
 baseline_export <- baseline_params %>% select(-empirical_fn)
 write_csv(baseline_export, file.path(TAB_DIR, "spi_baseline_parameters.csv"))
 
-# Fitting convergence & failure summary
 fitting_convergence <- baseline_params %>%
   group_by(Scale, State, method) %>%
   summarise(count = n(), .groups = "drop") %>%
@@ -223,60 +270,12 @@ fitting_convergence <- baseline_params %>%
 write_csv(fitting_convergence, file.path(TAB_DIR, "spi_fitting_convergence_by_state.csv"))
 
 # ---------------------------------------------------------------------------
-# 5. Vectorized SPI Calculation via McKee (1993) Formulation
-#    Using smooth empirical CDF fallback via ecdf()
+# 5. Compute SPI-1, SPI-4, SPI-8 using shared compute_spi_from_baseline()
 # ---------------------------------------------------------------------------
-compute_spi_from_baseline <- function(df, baseline_df, scale_val) {
-  acc_col <- paste0("Rain_acc_", scale_val)
-  spi_col <- paste0("SPI_", scale_val)
-  
-  base_sub <- baseline_df %>% filter(Scale == scale_val)
-  
-  df_joined <- df %>%
-    left_join(base_sub %>% select(State, Epi_Week, shape, rate, q, empirical_fn), by = c("State", "Epi_Week"))
-  
-  spi_vals <- numeric(nrow(df_joined))
-  
-  for (i in seq_len(nrow(df_joined))) {
-    val <- df_joined[[acc_col]][i]
-    q_val <- df_joined$q[i]
-    shape <- df_joined$shape[i]
-    rate <- df_joined$rate[i]
-    
-    emp_cell <- df_joined$empirical_fn[i]
-    emp_fn <- if (is.list(emp_cell)) emp_cell[[1]] else NULL
-    
-    if (is.na(val) || is.na(q_val)) {
-      spi_vals[i] <- NA_real_
-      next
-    }
-    
-    if (val == 0) {
-      H_val <- q_val
-    } else {
-      if (is.na(shape) || is.na(rate) || shape <= 0 || rate <= 0 || !is.function(emp_fn)) {
-        prob_nz <- if (is.function(emp_fn)) emp_fn(val) else 0.5
-        H_val <- q_val + (1 - q_val) * prob_nz
-      } else {
-        prob_nz <- pgamma(val, shape = shape, rate = rate)
-        H_val <- q_val + (1 - q_val) * prob_nz
-      }
-    }
-    
-    H_val <- pmin(pmax(H_val, 1e-10), 1.0 - 1e-10)
-    s_val <- qnorm(H_val)
-    spi_vals[i] <- if (is.finite(s_val)) s_val else 0.0
-  }
-  
-  df_joined[[spi_col]] <- spi_vals
-  df_joined %>% select(-shape, -rate, -q, -empirical_fn)
-}
-
 weekly <- compute_spi_from_baseline(weekly, baseline_params, 1)
 weekly <- compute_spi_from_baseline(weekly, baseline_params, 4)
 weekly <- compute_spi_from_baseline(weekly, baseline_params, 8)
 
-# Export missingness report by state and scale
 missing_spi_report <- weekly %>%
   group_by(State) %>%
   summarise(
@@ -288,28 +287,33 @@ missing_spi_report <- weekly %>%
 write_csv(missing_spi_report, file.path(TAB_DIR, "spi_missing_counts_by_state.csv"))
 
 # ---------------------------------------------------------------------------
-# 6. Comprehensive Validation & Target Benchmarking (2018-2023)
+# 6. Validation & Target Benchmarking (2018-2023)
 # ---------------------------------------------------------------------------
 ref_subset <- weekly %>% filter(Year <= 2023)
 
 state_spi_validation <- ref_subset %>%
   group_by(State) %>%
   summarise(
-    SPI1_Mean = mean(SPI_1, na.rm = TRUE), SPI1_SD = sd(SPI_1, na.rm = TRUE), SPI1_Pass = abs(SPI1_Mean) < 0.1 && abs(SPI1_SD - 1.0) < 0.1,
-    SPI4_Mean = mean(SPI_4, na.rm = TRUE), SPI4_SD = sd(SPI_4, na.rm = TRUE), SPI4_Pass = abs(SPI4_Mean) < 0.1 && abs(SPI4_SD - 1.0) < 0.1,
-    SPI8_Mean = mean(SPI_8, na.rm = TRUE), SPI8_SD = sd(SPI_8, na.rm = TRUE), SPI8_Pass = abs(SPI8_Mean) < 0.1 && abs(SPI8_SD - 1.0) < 0.1,
+    SPI1_Mean = mean(SPI_1, na.rm = TRUE), SPI1_SD = sd(SPI_1, na.rm = TRUE),
+    SPI1_Pass = abs(SPI1_Mean) < 0.1 && abs(SPI1_SD - 1.0) < 0.1,
+    SPI4_Mean = mean(SPI_4, na.rm = TRUE), SPI4_SD = sd(SPI_4, na.rm = TRUE),
+    SPI4_Pass = abs(SPI4_Mean) < 0.1 && abs(SPI4_SD - 1.0) < 0.1,
+    SPI8_Mean = mean(SPI_8, na.rm = TRUE), SPI8_SD = sd(SPI_8, na.rm = TRUE),
+    SPI8_Pass = abs(SPI8_Mean) < 0.1 && abs(SPI8_SD - 1.0) < 0.1,
     .groups = "drop"
   )
 
+print(state_spi_validation)
 write_csv(state_spi_validation, file.path(TAB_DIR, "state_spi_validation_targets.csv"))
 
 # ---------------------------------------------------------------------------
-# 7. Global Diagnostic Summary Table (Median AD p-value & Convergence)
+# 7. Global Diagnostic Summary Table
 # ---------------------------------------------------------------------------
 diagnostic_summary <- tibble(
   Scale = character(), Mean = numeric(), SD = numeric(),
   Skewness = numeric(), Kurtosis = numeric(),
-  `Median AD p-value` = numeric(), `% AD Pass (p>0.05)` = numeric(), `MLE success (%)` = numeric()
+  `Median AD p-value` = numeric(), `% AD Pass (p>0.05)` = numeric(),
+  `MLE success (%)` = numeric()
 )
 
 for (sc in c(1, 4, 8)) {
@@ -334,10 +338,11 @@ for (sc in c(1, 4, 8)) {
   ))
 }
 
+print(diagnostic_summary)
 write_csv(diagnostic_summary, file.path(TAB_DIR, "spi_global_diagnostic_summary.csv"))
 
 # ---------------------------------------------------------------------------
-# 8. ggplot2 Publication-Quality Q-Q Plots with Confidence Bands
+# 8. Normal Q-Q Plots
 # ---------------------------------------------------------------------------
 dir.create(file.path(FIG_DIR, "supp_qq"), showWarnings = FALSE, recursive = TRUE)
 
@@ -361,12 +366,13 @@ for (st in FOCAL_STATES) {
         plot.subtitle = element_text(color = "gray40", size = 10)
       )
     
-    ggsave(file.path(FIG_DIR, "supp_qq", sprintf("SPI_QQ_SPI%d_%s.pdf", sc, st)), p, width = 6, height = 5)
+    ggsave(file.path(FIG_DIR, "supp_qq", sprintf("SPI_QQ_SPI%d_%s.pdf", sc, st)),
+           p, width = 6, height = 5)
   }
 }
 
 # ---------------------------------------------------------------------------
-# 9. Annual Panel & Integrity Checks
+# 9. Annual Panel, National Integrity, & Full 2018-2025 Focal State Concordance
 # ---------------------------------------------------------------------------
 annual_raw <- readxl::read_excel(ANNUAL_XLSX) %>% rename_with(str_trim)
 
@@ -395,124 +401,66 @@ integrity_check <- annual_long %>%
     reported_total = sapply(Year, function(y) {
       col <- paste0("Cumulative Confirmed_", y)
       if (col %in% names(total_row)) total_row[[col]] else NA_real_
-    })
+    }),
+    discrepancy = computed_total - reported_total
   )
 
 write_csv(integrity_check, file.path(TAB_DIR, "national_total_integrity_check.csv"))
-integrity_check
+print(integrity_check)
+
+# Concordance between weekly compiled sums and NCDC annual totals (ALL 2018-2025)
+weekly_annual_sums <- weekly %>%
+  group_by(State, Year) %>%
+  summarise(Weekly_Sum = sum(Cases, na.rm = TRUE), .groups = "drop")
+
+focal_concordance <- annual_long %>%
+  filter(State %in% FOCAL_STATES) %>%
+  rename(NCDC_Annual = Cases) %>%
+  full_join(weekly_annual_sums, by = c("State", "Year")) %>%
+  mutate(
+    Difference = Weekly_Sum - NCDC_Annual,
+    Pct_Diff = if_else(NCDC_Annual > 0, round(100 * Difference / NCDC_Annual, 2), NA_real_)
+  ) %>%
+  arrange(Year, State)
+
+print(focal_concordance, n = Inf)
+write_csv(focal_concordance, file.path(TAB_DIR, "focal_states_annual_concordance_2018_2025.csv"))
+
 # ---------------------------------------------------------------------------
-# Save prepared data (includes weekly_original for sensitivity analysis)
+# Save prepared data
 # ---------------------------------------------------------------------------
 saveRDS(
   list(
-    weekly           = weekly,
-    weekly_original  = weekly_raw,   # uninterpolated rainfall, pre-SPI
-    baseline_params  = baseline_params,
-    annual_long      = annual_long,
+    weekly            = weekly,
+    weekly_original   = weekly_raw,
+    baseline_params   = baseline_params,
+    annual_long       = annual_long,
     annual_cumulative = annual_cumulative
   ),
   file.path(OUT_DIR, "prepared_data.rds")
 )
-cat("\nData preparation completed\n")
-
+cat("\nData preparation completed.\n")
 
 # ============================================================================
-# 01b_rainfall_interpolation_sensitivity.R
-# Robustness check: do the SPI-based lag and coherence estimates depend on
-# the rainfall-interpolation procedure used in 01a_data_prep_SPI.R?
-#
-# Compares `weekly_original` (rainfall as reported, missing weeks left as NA
-# and dropped case-wise) against `weekly` (linearly interpolated + LOCF/NOCB-
-# completed) on SPI distribution properties (mean, SD) at each scale
-# (SPI-1, SPI-4, SPI-8).
-#
-# Reads `baseline_params` and `compute_spi_from_baseline()` from
-# prepared_data.rds / redefines them locally, so this script has no hidden
-# dependency on 01a's R session and can be run independently.
+# 01b. Rainfall Interpolation Sensitivity Check (on prepared_data.rds)
 # ============================================================================
-
-# (This section is already included above; for clarity, we run it here as a separate block.)
-# If you split into two files, move everything below this line into 01b.R
-
-source("00_setup.R")   # if run separately, but we are in the same script
-
-prepped         <- readRDS(file.path(OUT_DIR, "prepared_data.rds"))
-weekly          <- prepped$weekly           # interpolated rainfall & SPI
-weekly_original <- prepped$weekly_original  # rainfall as reported (NAs retained)
-baseline_params <- prepped$baseline_params  # Gamma/empirical baseline fits from 01a
-
-# Local copy of the SPI transform (identical to the one in 01a) so this
-# script has no hidden dependency on 01a's environment.
-compute_spi_from_baseline <- function(df, baseline_df, scale_val) {
-  acc_col <- paste0("Rain_acc_", scale_val)
-  spi_col <- paste0("SPI_", scale_val)
-  
-  base_sub <- baseline_df %>% filter(Scale == scale_val)
-  
-  df_joined <- df %>%
-    left_join(base_sub %>% select(State, Epi_Week, shape, rate, q, empirical_fn), by = c("State", "Epi_Week"))
-  
-  spi_vals <- numeric(nrow(df_joined))
-  
-  for (i in seq_len(nrow(df_joined))) {
-    val <- df_joined[[acc_col]][i]
-    q_val <- df_joined$q[i]
-    shape <- df_joined$shape[i]
-    rate <- df_joined$rate[i]
-    
-    emp_cell <- df_joined$empirical_fn[i]
-    emp_fn <- if (is.list(emp_cell)) emp_cell[[1]] else NULL
-    
-    if (is.na(val) || is.na(q_val)) {
-      spi_vals[i] <- NA_real_
-      next
-    }
-    
-    if (val == 0) {
-      H_val <- q_val
-    } else {
-      if (is.na(shape) || is.na(rate) || shape <= 0 || rate <= 0 || !is.function(emp_fn)) {
-        prob_nz <- if (is.function(emp_fn)) emp_fn(val) else 0.5
-        H_val <- q_val + (1 - q_val) * prob_nz
-      } else {
-        prob_nz <- pgamma(val, shape = shape, rate = rate)
-        H_val <- q_val + (1 - q_val) * prob_nz
-      }
-    }
-    
-    H_val <- pmin(pmax(H_val, 1e-10), 1.0 - 1e-10)
-    s_val <- qnorm(H_val)
-    spi_vals[i] <- if (is.finite(s_val)) s_val else 0.0
-  }
-  
-  df_joined[[spi_col]] <- spi_vals
-  df_joined %>% select(-shape, -rate, -q, -empirical_fn)
-}
-
-# ---------------------------------------------------------------------------
-# Recompute SPI on the original (uninterpolated) series for comparison
-# ---------------------------------------------------------------------------
-weekly_original <- weekly_original %>%
+weekly_original_spi <- weekly_raw %>%
   group_by(State) %>%
   arrange(Year, week_idx) %>%
   mutate(
     Rain_acc_1 = Rainfall_mm,
-    Rain_acc_4 = rollapply(Rainfall_mm, width = 4, FUN = sum, align = "right", fill = NA, na.rm = FALSE),
-    Rain_acc_8 = rollapply(Rainfall_mm, width = 8, FUN = sum, align = "right", fill = NA, na.rm = FALSE)
+    Rain_acc_4 = zoo::rollapply(Rainfall_mm, width = 4, FUN = sum, align = "right", fill = NA),
+    Rain_acc_8 = zoo::rollapply(Rainfall_mm, width = 8, FUN = sum, align = "right", fill = NA)
   ) %>%
   ungroup()
 
-# Compute SPI for original series using the same baseline parameters
-weekly_original <- compute_spi_from_baseline(weekly_original, baseline_params, 1)
-weekly_original <- compute_spi_from_baseline(weekly_original, baseline_params, 4)
-weekly_original <- compute_spi_from_baseline(weekly_original, baseline_params, 8)
+weekly_original_spi <- compute_spi_from_baseline(weekly_original_spi, baseline_params, 1)
+weekly_original_spi <- compute_spi_from_baseline(weekly_original_spi, baseline_params, 4)
+weekly_original_spi <- compute_spi_from_baseline(weekly_original_spi, baseline_params, 8)
 
-# ---------------------------------------------------------------------------
-# Compare metrics between interpolated and original series
-# ---------------------------------------------------------------------------
 compare_one_state_spi <- function(st) {
-  d_orig <- weekly_original %>% filter(State == st) %>% arrange(Year, week_idx)
-  d_int  <- weekly         %>% filter(State == st) %>% arrange(Year, week_idx)
+  d_orig <- weekly_original_spi %>% filter(State == st) %>% arrange(Year, week_idx)
+  d_int  <- weekly              %>% filter(State == st) %>% arrange(Year, week_idx)
   
   tibble(
     State = st,
@@ -520,12 +468,10 @@ compare_one_state_spi <- function(st) {
     SPI1_mean_int  = mean(d_int$SPI_1, na.rm = TRUE),
     SPI1_sd_orig   = sd(d_orig$SPI_1, na.rm = TRUE),
     SPI1_sd_int    = sd(d_int$SPI_1, na.rm = TRUE),
-    
     SPI4_mean_orig = mean(d_orig$SPI_4, na.rm = TRUE),
     SPI4_mean_int  = mean(d_int$SPI_4, na.rm = TRUE),
     SPI4_sd_orig   = sd(d_orig$SPI_4, na.rm = TRUE),
     SPI4_sd_int    = sd(d_int$SPI_4, na.rm = TRUE),
-    
     SPI8_mean_orig = mean(d_orig$SPI_8, na.rm = TRUE),
     SPI8_mean_int  = mean(d_int$SPI_8, na.rm = TRUE),
     SPI8_sd_orig   = sd(d_orig$SPI_8, na.rm = TRUE),
@@ -546,17 +492,14 @@ sensitivity_table <- map_dfr(FOCAL_STATES, compare_one_state_spi) %>%
 print(sensitivity_table)
 write_csv(sensitivity_table, file.path(TAB_DIR, "spi_rainfall_interpolation_sensitivity.csv"))
 
-max_mean_diff <- max(c(sensitivity_table$SPI1_mean_diff, sensitivity_table$SPI4_mean_diff, sensitivity_table$SPI8_mean_diff), na.rm = TRUE)
-max_sd_diff   <- max(c(sensitivity_table$SPI1_sd_diff, sensitivity_table$SPI4_sd_diff, sensitivity_table$SPI8_sd_diff), na.rm = TRUE)
+max_mean_diff <- max(c(sensitivity_table$SPI1_mean_diff,
+                       sensitivity_table$SPI4_mean_diff,
+                       sensitivity_table$SPI8_mean_diff), na.rm = TRUE)
+max_sd_diff   <- max(c(sensitivity_table$SPI1_sd_diff,
+                       sensitivity_table$SPI4_sd_diff,
+                       sensitivity_table$SPI8_sd_diff), na.rm = TRUE)
 
 cat(sprintf(
   "\nLargest mean SPI discrepancy across states/scales: %.3f. Largest SD discrepancy: %.3f.\n",
   max_mean_diff, max_sd_diff
 ))
-
-cat(if (max_mean_diff <= 0.1 && max_sd_diff <= 0.1) {
-  "Sensitivity analysis passed: Interpolation procedure has a negligible effect on standardized precipitation indices -> results are robust.\n"
-} else {
-  "Discrepancies exceed acceptable thresholds for at least one state/scale - inspect `spi_rainfall_interpolation_sensitivity.csv`.\n"
-})
-
