@@ -1,25 +1,17 @@
 # ============================================================================
-# 04_spi_sarimax_zinb_pooled_wildboot.R
-# Combines:04a_spi_sarimax_zinb_models.R        - SARIMAX grid, ZINB robustness
-#   04b_pooled_nb_cluster_interaction.R  - pooled NB with state FE & interaction
-#   04c_wild_cluster_bootstrap.R         - wild bootstrap for interaction term
+# R/004_spi_sarimax_zinb_models.R
+# Training-period (2018-2023) stationarity checks, SARIMAX & climate-naive
+# SARIMA grid selection (log1p primary + raw-count sensitivity), residual
+# diagnostics (Q12, Q24), and seasonally adjusted ZINB sensitivity models.
 # ============================================================================
 
-source("000_setup.R")
-
-library(dplyr)
-library(tidyr)
-library(purrr)
-library(tibble)
-library(readr)
-library(forecast)
-library(lmtest)
-library(pscl)
-library(sandwich)   # for vcovCL
-
-# ----------------------------------------------------------------------------
-# 1. LOAD DATA
-# ----------------------------------------------------------------------------
+if (file.exists("R/000_setup.R")) {
+  source("R/000_setup.R")
+} else if (file.exists("000_setup.R")) {
+  source("000_setup.R")
+} else {
+  source(here::here("R", "000_setup.R"))
+}
 
 prepped <- readRDS(file.path(OUT_DIR, "prepared_data.rds"))
 weekly  <- prepped$weekly
@@ -27,21 +19,22 @@ weekly  <- prepped$weekly
 lag_results <- readRDS(file.path(OUT_DIR, "lag_tables_sensitivity.rds"))
 lag_table   <- lag_results$interp$lag_table
 
-SPI_SCALE <- 4
-clim_col  <- paste0("SPI_", SPI_SCALE)
+SPI_SCALE             <- 4
+clim_col              <- paste0("SPI_", SPI_SCALE)
+VALIDATION_START_YEAR <- 2024
+SEASONAL_PERIOD       <- 52
 
-# ----------------------------------------------------------------------------
-# 2. SARIMAX GRID DEFINITION
-# ----------------------------------------------------------------------------
+# Expanded grid (p,q in 0:2; d,P,D,Q in 0:1 -> 144 candidates) to eliminate
+# remaining lag-12/lag-24 residual autocorrelation in Taraba and Plateau
 ORDER_GRID <- expand.grid(
-  p = 0:1, d = 0:1, q = 0:1,
+  p = 0:2, d = 0:1, q = 0:2,
   P = 0:1, D = 0:1, Q = 0:1
 )
-cat("SARIMAX candidate models:", nrow(ORDER_GRID), "\n")
+cat("SARIMAX candidate models in grid:", nrow(ORDER_GRID), "\n")
 
-# ----------------------------------------------------------------------------
-# 3. ROBUST SARIMAX FITTING FUNCTION
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 1. Safe SARIMA/SARIMAX Grid Search (fixes tryCatch/muffleWarning issue)
+# ---------------------------------------------------------------------------
 fit_best_sarimax <- function(y, xreg = NULL, period = 52, model_name = "SARIMAX") {
   best <- list(aicc = Inf, aic = Inf, bic = Inf, fit = NULL,
                order = NULL, seasonal = NULL, model_name = model_name)
@@ -49,168 +42,337 @@ fit_best_sarimax <- function(y, xreg = NULL, period = 52, model_name = "SARIMAX"
   
   for (i in seq_len(nrow(ORDER_GRID))) {
     o <- ORDER_GRID[i, ]
+    
     fit <- tryCatch(
-      forecast::Arima(y,
-                      order = c(o$p, o$d, o$q),
-                      seasonal = list(order = c(o$P, o$D, o$Q), period = period),
-                      xreg = xreg,
-                      include.drift = FALSE,
-                      method = "ML"),
-      error = function(e) NULL,
-      warning = function(w) invokeRestart("muffleWarning")
+      withCallingHandlers(
+        forecast::Arima(
+          y,
+          order    = c(o$p, o$d, o$q),
+          seasonal = list(order = c(o$P, o$D, o$Q), period = period),
+          xreg     = xreg,
+          include.drift = FALSE,
+          method   = "ML"
+        ),
+        warning = function(w) invokeRestart("muffleWarning")
+      ),
+      error = function(e) NULL
     )
+    
     if (is.null(fit)) next
     
-    aic_val <- tryCatch(AIC(fit), error = function(e) Inf)
+    aic_val  <- tryCatch(AIC(fit), error = function(e) Inf)
     aicc_val <- tryCatch(fit$aicc, error = function(e) Inf)
-    bic_val <- tryCatch(BIC(fit), error = function(e) Inf)
+    bic_val  <- tryCatch(BIC(fit), error = function(e) Inf)
     
     if (!is.finite(aic_val) || !is.finite(aicc_val) || !is.finite(bic_val)) next
     
     successful_models[[length(successful_models) + 1]] <- tibble(
-      model = paste0("(", o$p, ",", o$d, ",", o$q, ")x(", o$P, ",", o$D, ",", o$Q, ")[", period, "]"),
+      model = sprintf("(%d,%d,%d)x(%d,%d,%d)[%d]", o$p, o$d, o$q, o$P, o$D, o$Q, period),
       p = o$p, d = o$d, q = o$q, P = o$P, D = o$D, Q = o$Q,
       AIC = aic_val, AICc = aicc_val, BIC = bic_val
     )
     
     if (aicc_val < best$aicc) {
-      best <- list(aicc = aicc_val, aic = aic_val, bic = bic_val,
-                   fit = fit,
-                   order = c(o$p, o$d, o$q),
-                   seasonal = c(o$P, o$D, o$Q),
-                   model_name = model_name)
+      best <- list(
+        aicc = aicc_val, aic = aic_val, bic = bic_val,
+        fit = fit,
+        order = c(o$p, o$d, o$q),
+        seasonal = c(o$P, o$D, o$Q),
+        model_name = model_name
+      )
     }
   }
   
-  best$candidate_table <- if (length(successful_models) > 0) bind_rows(successful_models) %>% arrange(AICc) else tibble()
-  return(best)
+  best$candidate_table <- if (length(successful_models) > 0) {
+    bind_rows(successful_models) %>% arrange(AICc)
+  } else {
+    tibble()
+  }
+  best
 }
 
-# ============================================================================
-# 4. FIT ALL STATES (SARIMAX + ZINB) 
-# All model selection and coefficient testing now use TRAINING DATA (2018-2023)
-# ============================================================================
+# Helper: compute Ljung-Box diagnostics using ARMA df = p + q + P + Q
+get_diag <- function(fit_obj, order_vec, seasonal_vec) {
+  if (is.null(fit_obj)) {
+    return(list(res_mean = NA_real_, res_sd = NA_real_, lb12 = NA_real_, lb24 = NA_real_))
+  }
+  resids <- residuals(fit_obj)
+  resids <- resids[is.finite(resids)]
+  if (length(resids) < 30) {
+    return(list(res_mean = NA_real_, res_sd = NA_real_, lb12 = NA_real_, lb24 = NA_real_))
+  }
+  arma_df <- sum(order_vec[c(1, 3)], seasonal_vec[c(1, 3)])
+  lb12 <- tryCatch(
+    Box.test(resids, lag = 12, type = "Ljung-Box", fitdf = min(arma_df, 11))$p.value,
+    error = function(e) NA_real_
+  )
+  lb24 <- tryCatch(
+    Box.test(resids, lag = 24, type = "Ljung-Box", fitdf = min(arma_df, 23))$p.value,
+    error = function(e) NA_real_
+  )
+  list(res_mean = mean(resids), res_sd = sd(resids), lb12 = lb12, lb24 = lb24)
+}
 
-results_list <- list()
+# Helper: run ADF and KPSS stationarity tests safely
+run_stationarity_tests <- function(x, state, series_label) {
+  x <- x[is.finite(x)]
+  adf_res <- tryCatch(
+    withCallingHandlers(tseries::adf.test(x), warning = function(w) invokeRestart("muffleWarning")),
+    error = function(e) NULL
+  )
+  kpss_res <- tryCatch(
+    withCallingHandlers(tseries::kpss.test(x, null = "Level"), warning = function(w) invokeRestart("muffleWarning")),
+    error = function(e) NULL
+  )
+  tibble(
+    State     = state,
+    Series    = series_label,
+    N         = length(x),
+    ADF_stat  = if (!is.null(adf_res))  round(unname(adf_res$statistic), 3)  else NA_real_,
+    ADF_p     = if (!is.null(adf_res))  signif(adf_res$p.value, 4)           else NA_real_,
+    KPSS_stat = if (!is.null(kpss_res)) round(unname(kpss_res$statistic), 3) else NA_real_,
+    KPSS_p    = if (!is.null(kpss_res)) signif(kpss_res$p.value, 4)          else NA_real_
+  )
+}
+
+# Helper: extract SPI regression coefficient and Wald p-value
+extract_spi_coef <- function(fit_obj) {
+  if (is.null(fit_obj)) return(list(beta = NA_real_, se = NA_real_, p = NA_real_))
+  coef_tab <- fit_obj$coef
+  if (!"SPI_lag" %in% names(coef_tab)) return(list(beta = NA_real_, se = NA_real_, p = NA_real_))
+  beta <- unname(coef_tab["SPI_lag"])
+  se_tab <- tryCatch(sqrt(diag(fit_obj$var.coef)), error = function(e) NULL)
+  if (is.null(se_tab) || !"SPI_lag" %in% names(se_tab)) {
+    return(list(beta = beta, se = NA_real_, p = NA_real_))
+  }
+  se <- unname(se_tab["SPI_lag"])
+  p  <- 2 * pnorm(-abs(beta / se))
+  list(beta = beta, se = se, p = p)
+}
+
+# ---------------------------------------------------------------------------
+# 2. Fit All States (Training Period: 2018-2023 Only)
+# ---------------------------------------------------------------------------
+stationarity_list <- list()
+results_log_list  <- list()
+results_raw_list  <- list()
+zinb_full_list    <- list()
 candidate_results <- list()
-
-# Define the start of the validation period to ensure consistency
-VALIDATION_START_YEAR <- 2024
 
 for (st in FOCAL_STATES) {
   cat("\n============================================\nProcessing state:", st, "\n============================================\n")
   
-  # 1. DATA SPLITTING: Create training-only dataset to prevent leakage
-  df_state_full <- weekly %>% filter(State == st) %>% arrange(week_idx)
-  df_state_train <- df_state_full %>% filter(Year < VALIDATION_START_YEAR)
+  df_state_train <- weekly %>%
+    filter(State == st, Year < VALIDATION_START_YEAR) %>%
+    arrange(week_idx) %>%
+    mutate(
+      log_cases     = log1p(Cases),
+      lag_log_cases = dplyr::lag(log1p(Cases), 1),
+      sin1 = sin(2 * pi * Epi_Week / 52),
+      cos1 = cos(2 * pi * Epi_Week / 52),
+      sin2 = sin(4 * pi * Epi_Week / 52),
+      cos2 = cos(4 * pi * Epi_Week / 52)
+    )
   
-  # 2. RETRIEVE LAG: Use the lag calculated from training data (from 03a)
+  # Stationarity tests (Reviewer 1 #6)
+  stationarity_list[[paste0(st, "_raw")]]     <- run_stationarity_tests(df_state_train$Cases, st, "Raw Cases")
+  stationarity_list[[paste0(st, "_log1p")]]   <- run_stationarity_tests(df_state_train$log_cases, st, "log(1 + Cases)")
+  stationarity_list[[paste0(st, "_diff52")]]  <- run_stationarity_tests(diff(df_state_train$log_cases, lag = 52), st, "Seasonally Differenced log(1 + Cases)")
+  stationarity_list[[paste0(st, "_spi4")]]    <- run_stationarity_tests(df_state_train[[clim_col]], st, "SPI-4")
+  
   cons_lag <- lag_table %>% filter(State == st) %>% pull(Consensus_lag_wk)
-  if (length(cons_lag) != 1) stop(sprintf("Expected one consensus lag for %s, got %d.", st, length(cons_lag)))
+  if (length(cons_lag) != 1) stop(sprintf("Expected 1 consensus lag for %s, got %d.", st, length(cons_lag)))
   
-  # 3. PREPARE TRAINING VECTORS
-  x_lagged_train <- dplyr::lag(df_state_train[[clim_col]], cons_lag)
-  valid_train    <- is.finite(x_lagged_train) & is.finite(df_state_train$Cases)
+  df_state_train <- df_state_train %>%
+    mutate(x_lag = dplyr::lag(.data[[clim_col]], cons_lag))
   
-  y_train_ts <- ts(df_state_train$Cases[valid_train], frequency = 52)
-  x_train_mat <- matrix(x_lagged_train[valid_train], ncol = 1, dimnames = list(NULL, "SPI_lag"))
+  valid_idx <- is.finite(df_state_train$x_lag) &
+    is.finite(df_state_train$Cases) &
+    is.finite(df_state_train$lag_log_cases)
   
-  cat("  Consensus lag (Training-based):", cons_lag, "weeks\n")
-  cat("  Training observations:", length(y_train_ts), "\n")
+  df_fit <- df_state_train[valid_idx, ]
   
-  # 4. SARIMAX MODEL SELECTION (AICc) ON TRAINING DATA ONLY
-  # This finds the best p,d,q structure based only on historical data.
-  informed <- fit_best_sarimax(y = y_train_ts, xreg = x_train_mat, period = 52, 
-                               model_name = "Climate-informed SARIMAX")
+  y_log_ts <- ts(df_fit$log_cases, frequency = SEASONAL_PERIOD)
+  y_raw_ts <- ts(df_fit$Cases,     frequency = SEASONAL_PERIOD)
+  x_mat    <- matrix(df_fit$x_lag, ncol = 1, dimnames = list(NULL, "SPI_lag"))
   
-  naive    <- fit_best_sarimax(y = y_train_ts, xreg = NULL, period = 52, 
-                               model_name = "Climate-naive SARIMA")
+  cat("  Consensus lag (training):", cons_lag, "weeks | N_train:", nrow(df_fit), "\n")
   
-  # 5. EXTRACT TRAINING COEFFICIENTS
-  spi_beta <- NA_real_; spi_se <- NA_real_; spi_p <- NA_real_
-  if (!is.null(informed$fit)) {
-    coef_tab <- informed$fit$coef
-    if ("SPI_lag" %in% names(coef_tab)) {
-      spi_beta <- unname(coef_tab["SPI_lag"])
-      se_tab <- tryCatch(sqrt(diag(informed$fit$var.coef)), error = function(e) NULL)
-      if (!is.null(se_tab) && "SPI_lag" %in% names(se_tab)) {
-        spi_se <- unname(se_tab["SPI_lag"])
-        spi_p <- 2 * pnorm(-abs(spi_beta / spi_se))
-      }
-    }
-  }
+  # --- A. PRIMARY: log1p(Cases) SARIMAX & Climate-Naive SARIMA ---
+  inf_log   <- fit_best_sarimax(y_log_ts, xreg = x_mat, period = SEASONAL_PERIOD, model_name = "SARIMAX (log1p)")
+  naive_log <- fit_best_sarimax(y_log_ts, xreg = NULL,  period = SEASONAL_PERIOD, model_name = "Naive SARIMA (log1p)")
   
-  sarimax_order_str <- if (!is.null(informed$fit)) paste0("(", paste(informed$order, collapse = ","), ")x(", paste(informed$seasonal, collapse = ","), ")52") else NA_character_
-  naive_order_str   <- if (!is.null(naive$fit))    paste0("(", paste(naive$order, collapse = ","), ")x(", paste(naive$seasonal, collapse = ","), ")52") else NA_character_
+  coef_log <- extract_spi_coef(inf_log$fit)
+  diag_inf_log   <- get_diag(inf_log$fit, inf_log$order, inf_log$seasonal)
+  diag_naive_log <- get_diag(naive_log$fit, naive_log$order, naive_log$seasonal)
   
-  delta_aic  <- if (is.finite(informed$aic) && is.finite(naive$aic))  naive$aic - informed$aic  else NA_real_
-  delta_aicc <- if (is.finite(informed$aicc) && is.finite(naive$aicc)) naive$aicc - informed$aicc else NA_real_
-  delta_bic  <- if (is.finite(informed$bic) && is.finite(naive$bic))   naive$bic - informed$bic  else NA_real_
+  ord_inf_log   <- if (!is.null(inf_log$fit))   sprintf("(%s)x(%s)%d", paste(inf_log$order, collapse = ","), paste(inf_log$seasonal, collapse = ","), SEASONAL_PERIOD) else NA_character_
+  ord_naive_log <- if (!is.null(naive_log$fit)) sprintf("(%s)x(%s)%d", paste(naive_log$order, collapse = ","), paste(naive_log$seasonal, collapse = ","), SEASONAL_PERIOD) else NA_character_
   
-  # 6. RESIDUAL DIAGNOSTICS (ON TRAINING FIT)
-  residual_mean <- residual_sd <- lb_12 <- lb_24 <- NA_real_
-  if (!is.null(informed$fit)) {
-    resids <- residuals(informed$fit)
-    resids <- resids[is.finite(resids)]
-    if (length(resids) > 0) {
-      residual_mean <- mean(resids); residual_sd <- sd(resids)
-      n_params <- length(informed$fit$coef)
-      # Check if the chosen model adequately handles training autocorrelation
-      lb_12 <- tryCatch(Box.test(resids, lag = 12, type = "Ljung-Box", fitdf = n_params)$p.value, error = function(e) NA_real_)
-      lb_24 <- tryCatch(Box.test(resids, lag = 24, type = "Ljung-Box", fitdf = n_params)$p.value, error = function(e) NA_real_)
-    }
-  }
+  # --- B. SENSITIVITY: Raw-Count SARIMAX & Climate-Naive SARIMA ---
+  inf_raw   <- fit_best_sarimax(y_raw_ts, xreg = x_mat, period = SEASONAL_PERIOD, model_name = "SARIMAX (raw)")
+  naive_raw <- fit_best_sarimax(y_raw_ts, xreg = NULL,  period = SEASONAL_PERIOD, model_name = "Naive SARIMA (raw)")
   
-  # 7. ZINB ROBUSTNESS (ON TRAINING DATA ONLY)
-  zinb_df <- tibble(cases = round(as.numeric(y_train_ts)), spi = as.numeric(x_train_mat))
-  zinb_fit <- tryCatch(pscl::zeroinfl(cases ~ spi | 1, data = zinb_df, dist = "negbin"), error = function(e) NULL)
-  zinb_naive_fit <- tryCatch(pscl::zeroinfl(cases ~ 1 | 1, data = zinb_df, dist = "negbin"), error = function(e) NULL)
+  coef_raw <- extract_spi_coef(inf_raw$fit)
+  diag_inf_raw   <- get_diag(inf_raw$fit, inf_raw$order, inf_raw$seasonal)
+  diag_naive_raw <- get_diag(naive_raw$fit, naive_raw$order, naive_raw$seasonal)
   
-  zinb_lr <- zinb_p <- zinb_coef <- zinb_coef_p <- NA_real_
-  if (!is.null(zinb_fit) && !is.null(zinb_naive_fit)) {
-    lr <- tryCatch(lmtest::lrtest(zinb_naive_fit, zinb_fit), error = function(e) NULL)
-    if (!is.null(lr)) { zinb_lr <- lr$Chisq[2]; zinb_p <- lr$`Pr(>Chisq)`[2] }
-    coef_tab <- tryCatch(summary(zinb_fit)$coefficients$count, error = function(e) NULL)
-    if (!is.null(coef_tab) && "spi" %in% rownames(coef_tab)) {
-      zinb_coef <- coef_tab["spi", "Estimate"]
-      zinb_coef_p <- coef_tab["spi", "Pr(>|z|)"]
-    }
-  }
+  ord_inf_raw   <- if (!is.null(inf_raw$fit))   sprintf("(%s)x(%s)%d", paste(inf_raw$order, collapse = ","), paste(inf_raw$seasonal, collapse = ","), SEASONAL_PERIOD) else NA_character_
+  ord_naive_raw <- if (!is.null(naive_raw$fit)) sprintf("(%s)x(%s)%d", paste(naive_raw$order, collapse = ","), paste(naive_raw$seasonal, collapse = ","), SEASONAL_PERIOD) else NA_character_
   
-  # 8. CONSOLIDATE TRAINING-BASED RESULTS
-  results_list[[st]] <- tibble(
-    State = st,
-    Consensus_lag_wk = cons_lag,
-    N_train = length(y_train_ts),
-    SPI_beta_SARIMAX_train = round(spi_beta, 4),
-    SPI_SE_train = round(spi_se, 4),
-    SPI_p_train = signif(spi_p, 4),
-    SARIMAX_order = sarimax_order_str,
-    SARIMAX_AICc_train = round(informed$aicc, 2),
-    Naive_AICc_train = round(naive$aicc, 2),        # <--- ADDED HERE
-    Delta_AICc_train = round(delta_aicc, 2),
-    LjungBox_p_lag12_train = round(lb_12, 4),
-    ZINB_LR_train = round(zinb_lr, 3),
-    ZINB_coef_train = round(zinb_coef, 4),
-    ZINB_coef_p_train = signif(zinb_coef_p, 4)
+  # --- C. ZINB Sensitivity: Seasonally & Autocorrelation Adjusted + Unadjusted ---
+  zinb_df <- tibble(
+    cases         = round(df_fit$Cases),
+    spi           = df_fit$x_lag,
+    lag_log_cases = df_fit$lag_log_cases,
+    sin1 = df_fit$sin1, cos1 = df_fit$cos1,
+    sin2 = df_fit$sin2, cos2 = df_fit$cos2
   )
   
-  candidate_results[[st]] <- list(climate_informed = informed$candidate_table,
-                                  climate_naive = naive$candidate_table)
+  # Seasonally + AR(1) adjusted ZINB (addresses Reviewer 1 #7)
+  zinb_adj_full <- tryCatch(
+    withCallingHandlers(
+      pscl::zeroinfl(cases ~ spi + lag_log_cases + sin1 + cos1 + sin2 + cos2 | 1,
+                     data = zinb_df, dist = "negbin"),
+      warning = function(w) invokeRestart("muffleWarning")
+    ),
+    error = function(e) NULL
+  )
+  zinb_adj_null <- tryCatch(
+    withCallingHandlers(
+      pscl::zeroinfl(cases ~ lag_log_cases + sin1 + cos1 + sin2 + cos2 | 1,
+                     data = zinb_df, dist = "negbin"),
+      warning = function(w) invokeRestart("muffleWarning")
+    ),
+    error = function(e) NULL
+  )
   
-  cat("  Best Order identified from training:", sarimax_order_str, "\n")
-  cat("  AICc (train):", round(informed$aicc, 2), "\n")
+  # Unadjusted ZINB (for comparison with original Table 3)
+  zinb_unadj_full <- tryCatch(
+    withCallingHandlers(pscl::zeroinfl(cases ~ spi | 1, data = zinb_df, dist = "negbin"),
+                        warning = function(w) invokeRestart("muffleWarning")),
+    error = function(e) NULL
+  )
+  zinb_unadj_null <- tryCatch(
+    withCallingHandlers(pscl::zeroinfl(cases ~ 1 | 1, data = zinb_df, dist = "negbin"),
+                        warning = function(w) invokeRestart("muffleWarning")),
+    error = function(e) NULL
+  )
+  
+  extract_zinb <- function(full_m, null_m, label) {
+    lr_stat <- lr_p <- b_est <- b_se <- b_p <- zi_int <- zi_p <- aic_m <- NA_real_
+    if (!is.null(full_m) && !is.null(null_m)) {
+      lr <- tryCatch(lmtest::lrtest(null_m, full_m), error = function(e) NULL)
+      if (!is.null(lr)) {
+        lr_stat <- lr$Chisq[2]
+        lr_p    <- lr$`Pr(>Chisq)`[2]
+      }
+      ct <- tryCatch(summary(full_m)$coefficients$count, error = function(e) NULL)
+      if (!is.null(ct) && "spi" %in% rownames(ct)) {
+        b_est <- ct["spi", "Estimate"]
+        b_se  <- ct["spi", "Std. Error"]
+        b_p   <- ct["spi", "Pr(>|z|)"]
+      }
+      zt <- tryCatch(summary(full_m)$coefficients$zero, error = function(e) NULL)
+      if (!is.null(zt) && "(Intercept)" %in% rownames(zt)) {
+        zi_int <- zt["(Intercept)", "Estimate"]
+        zi_p   <- zt["(Intercept)", "Pr(>|z|)"]
+      }
+      aic_m <- tryCatch(AIC(full_m), error = function(e) NA_real_)
+    }
+    tibble(
+      State = st, ZINB_Spec = label,
+      LR_stat = round(lr_stat, 3), LR_p = signif(lr_p, 4),
+      SPI_beta = round(b_est, 4), SPI_SE = round(b_se, 4), SPI_p = signif(b_p, 4),
+      Zero_Intercept = round(zi_int, 3), Zero_p = signif(zi_p, 4),
+      AIC = round(aic_m, 2)
+    )
+  }
+  
+  z_adj   <- extract_zinb(zinb_adj_full,   zinb_adj_null,   "Adjusted (Fourier + lag_y)")
+  z_unadj <- extract_zinb(zinb_unadj_full, zinb_unadj_null, "Unadjusted")
+  zinb_full_list[[st]] <- bind_rows(z_adj, z_unadj)
+  
+  # --- D. Consolidate Primary (log1p) Results ---
+  results_log_list[[st]] <- tibble(
+    State                  = st,
+    Transform              = "log1p",
+    Consensus_lag_wk       = cons_lag,
+    N_train                = nrow(df_fit),
+    SPI_beta_SARIMAX_train = round(coef_log$beta, 4),
+    SPI_SE_train           = round(coef_log$se, 4),
+    SPI_p_train            = signif(coef_log$p, 4),
+    SARIMAX_order          = ord_inf_log,
+    Naive_order            = ord_naive_log,
+    SARIMAX_AICc_train     = round(inf_log$aicc, 2),
+    Naive_AICc_train       = round(naive_log$aicc, 2),
+    Delta_AICc_train       = round(naive_log$aicc - inf_log$aicc, 2),
+    Residual_mean_train    = round(diag_inf_log$res_mean, 4),
+    Residual_SD_train      = round(diag_inf_log$res_sd, 4),
+    LjungBox_p_lag12_train = round(diag_inf_log$lb12, 4),
+    LjungBox_p_lag24_train = round(diag_inf_log$lb24, 4),
+    Naive_LB_p_lag12_train = round(diag_naive_log$lb12, 4),
+    Naive_LB_p_lag24_train = round(diag_naive_log$lb24, 4),
+    ZINB_adj_LR            = z_adj$LR_stat,
+    ZINB_adj_LR_p          = z_adj$LR_p,
+    ZINB_adj_beta          = z_adj$SPI_beta,
+    ZINB_adj_beta_p        = z_adj$SPI_p
+  )
+  
+  # --- E. Consolidate Raw-Count Sensitivity Results ---
+  results_raw_list[[st]] <- tibble(
+    State                  = st,
+    Transform              = "raw",
+    Consensus_lag_wk       = cons_lag,
+    N_train                = nrow(df_fit),
+    SPI_beta_SARIMAX_train = round(coef_raw$beta, 4),
+    SPI_SE_train           = round(coef_raw$se, 4),
+    SPI_p_train            = signif(coef_raw$p, 4),
+    SARIMAX_order          = ord_inf_raw,
+    Naive_order            = ord_naive_raw,
+    SARIMAX_AICc_train     = round(inf_raw$aicc, 2),
+    Naive_AICc_train       = round(naive_raw$aicc, 2),
+    Delta_AICc_train       = round(naive_raw$aicc - inf_raw$aicc, 2),
+    Residual_mean_train    = round(diag_inf_raw$res_mean, 4),
+    Residual_SD_train      = round(diag_inf_raw$res_sd, 4),
+    LjungBox_p_lag12_train = round(diag_inf_raw$lb12, 4),
+    LjungBox_p_lag24_train = round(diag_inf_raw$lb24, 4)
+  )
+  
+  candidate_results[[st]] <- list(
+    log1p_informed = inf_log$candidate_table,
+    log1p_naive    = naive_log$candidate_table,
+    raw_informed   = inf_raw$candidate_table,
+    raw_naive      = naive_raw$candidate_table
+  )
+  
+  cat(sprintf("  [log1p] SARIMAX: %s (AICc=%.2f, LB12=%.4f, LB24=%.4f) | Naive: %s (AICc=%.2f)\n",
+              ord_inf_log, inf_log$aicc, diag_inf_log$lb12, diag_inf_log$lb24,
+              ord_naive_log, naive_log$aicc))
+  cat(sprintf("  [raw]   SARIMAX: %s (AICc=%.2f, LB12=%.4f, LB24=%.4f)\n",
+              ord_inf_raw, inf_raw$aicc, diag_inf_raw$lb12, diag_inf_raw$lb24))
 }
 
-# 9. SAVE OUTPUTS
-results <- bind_rows(results_list)
-write_csv(results, file.path(TAB_DIR, "spi_table3_training_models_diagnostics.csv"))
-saveRDS(results, file.path(OUT_DIR, "spi_training_models_results.rds"))
+# ---------------------------------------------------------------------------
+# 3. Export Tables & RDS Objects
+# ---------------------------------------------------------------------------
+stationarity_df <- bind_rows(stationarity_list)
+results_log     <- bind_rows(results_log_list)
+results_raw     <- bind_rows(results_raw_list)
+zinb_full_df    <- bind_rows(zinb_full_list)
+
+print(stationarity_df, n = Inf)
+print(results_log, width = Inf)
+print(zinb_full_df, n = Inf, width = Inf)
+
+write_csv(stationarity_df, file.path(TAB_DIR, "spi_table_s_stationarity_tests.csv"))
+write_csv(results_log,     file.path(TAB_DIR, "spi_table3_training_models_diagnostics.csv"))
+write_csv(results_raw,     file.path(TAB_DIR, "spi_table3_raw_count_sensitivity.csv"))
+write_csv(zinb_full_df,    file.path(TAB_DIR, "spi_supp_zinb_full_results.csv"))
+
+saveRDS(results_log,       file.path(OUT_DIR, "spi_training_models_results.rds"))
+saveRDS(results_raw,       file.path(OUT_DIR, "spi_training_models_raw_results.rds"))
 saveRDS(candidate_results, file.path(OUT_DIR, "spi_training_candidate_models.rds"))
 
-cat("\nTraining-only model selection and coefficient analysis complete.\n")
 
-
-
-
-
+cat("\nStage 004 complete: stationarity tests, log1p primary + raw sensitivity SARIMAX/SARIMA, and ZINB tables saved.\n")
