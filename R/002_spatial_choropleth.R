@@ -1,15 +1,15 @@
 # ============================================================================
-# 02_spatial_choropleth_moran.R
-# National choropleth maps (Figures 1-3) 
-
-# NOTE: this script needs a GADM Nigeria state-boundary shapefile at
-# data/gadm41_NGA_1.shp (the .shp plus its .dbf/.shx/.prj siblings). That file
-# was not among the three uploads (annual_data.xlsx, Cases_rainfal_data.xlsx,
-# climate_features.csv), so this stage cannot run yet - the guard below fails
-# fast with a clear message instead of a cryptic sf::st_read() error.
+# R/002_spatial_choropleth.R
+# National choropleth maps (Figures 1-3)
 # ============================================================================
 
-source("000_setup.R")
+if (file.exists("R/000_setup.R")) {
+  source("R/000_setup.R")
+} else if (file.exists("000_setup.R")) {
+  source("000_setup.R")
+} else {
+  source(here::here("R", "000_setup.R"))
+}
 
 if (!file.exists(SHAPEFILE)) {
   stop(
@@ -20,8 +20,8 @@ if (!file.exists(SHAPEFILE)) {
 }
 
 prepped           <- readRDS(file.path(OUT_DIR, "prepared_data.rds"))
-annual_long        <- prepped$annual_long
-annual_cumulative  <- prepped$annual_cumulative
+annual_long       <- prepped$annual_long
+annual_cumulative <- prepped$annual_cumulative
 
 gdf <- sf::st_read(SHAPEFILE, quiet = TRUE)
 
@@ -31,14 +31,13 @@ add_category <- function(df, case_col = "Cases") {
 }
 
 # ---------------------------------------------------------------------------
-# Figure 3: annual national choropleths, 2018-2025, focal states outlined
+# Annual national choropleths, 2018-2025, focal states outlined + shared legend
 # ---------------------------------------------------------------------------
 plot_annual_panels <- function(gdf, annual_long) {
   years <- sort(unique(annual_long$Year))
   
   panels <- lapply(years, function(yr) {
-    yr_data <- annual_long |>
-      dplyr::filter(Year == yr)
+    yr_data <- annual_long %>% dplyr::filter(Year == yr)
     merged <- gdf %>%
       left_join(yr_data, by = c("NAME_1" = "State")) %>%
       mutate(Cases = replace_na(Cases, 0)) %>%
@@ -46,8 +45,7 @@ plot_annual_panels <- function(gdf, annual_long) {
     
     ggplot(merged) +
       geom_sf(aes(fill = Category), color = "#BDC3C7", linewidth = 0.15) +
-      geom_sf(data = merged |>
-                dplyr::filter(NAME_1 %in% FOCAL_STATES),
+      geom_sf(data = merged %>% dplyr::filter(NAME_1 %in% FOCAL_STATES),
               fill = NA, color = "black", linewidth = 0.6) +
       scale_fill_manual(values = setNames(CASE_COLORS, CASE_LABELS),
                         drop = FALSE, na.value = "white") +
@@ -58,22 +56,26 @@ plot_annual_panels <- function(gdf, annual_long) {
                                       color = "#2C3E50"))
   })
   
-  # shared legend built from a dummy plot (cowplot is loaded centrally in
-  # 00_setup.R now, so cowplot::get_legend() resolves)
   legend_plot <- ggplot(gdf %>% mutate(Category = factor(CASE_LABELS[1], levels = CASE_LABELS))) +
     geom_sf(aes(fill = Category)) +
-    scale_fill_manual(values = setNames(CASE_COLORS, CASE_LABELS), name = NULL, drop = FALSE) +
-    theme_void() + theme(legend.position = "right")
+    scale_fill_manual(values = setNames(CASE_COLORS, CASE_LABELS),
+                      name = "Confirmed Cases", drop = FALSE) +
+    theme_void() +
+    theme(legend.position = "right",
+          legend.title = element_text(face = "bold", size = 11),
+          legend.text  = element_text(size = 10))
   legend <- cowplot::get_legend(legend_plot)
   
-  combined <- patchwork::wrap_plots(panels, ncol = 4)
+  grid_panels <- patchwork::wrap_plots(panels, ncol = 4)
+  combined <- cowplot::plot_grid(grid_panels, legend, ncol = 2, rel_widths = c(1, 0.13))
+  
   ggsave(file.path(FIG_DIR, "national_annual_choropleth.png"), combined,
-         width = 19, height = 11, dpi = 220, bg = "white")
+         width = 19, height = 10.5, dpi = 220, bg = "white")
   cat("Saved", file.path(FIG_DIR, "national_annual_choropleth.png"), "\n")
 }
 
 # ---------------------------------------------------------------------------
-# Figure 2: national cumulative choropleth, focal states labeled
+# National cumulative choropleth, focal states labeled
 # ---------------------------------------------------------------------------
 plot_cumulative <- function(gdf, annual_cumulative) {
   merged <- gdf %>%
@@ -81,18 +83,19 @@ plot_cumulative <- function(gdf, annual_cumulative) {
     mutate(Total = replace_na(Total, 0)) %>%
     add_category(case_col = "Total")
   
-  centroids <- merged |>
+  centroids <- merged %>%
     dplyr::filter(NAME_1 %in% FOCAL_STATES) %>%
-    sf::st_centroid() %>%
+    sf::st_point_on_surface() %>%
     mutate(lon = sf::st_coordinates(.)[, 1], lat = sf::st_coordinates(.)[, 2])
   
   p <- ggplot(merged) +
     geom_sf(aes(fill = Category), color = "#BDC3C7", linewidth = 0.15) +
-    geom_sf(data = merged %>% filter(NAME_1 %in% FOCAL_STATES),
+    geom_sf(data = merged %>% dplyr::filter(NAME_1 %in% FOCAL_STATES),
             fill = NA, color = "black", linewidth = 0.6) +
     geom_text(data = centroids, aes(x = lon, y = lat, label = NAME_1),
               fontface = "bold", size = 2.8) +
-    scale_fill_manual(values = setNames(CASE_COLORS, CASE_LABELS), name = NULL, drop = FALSE) +
+    scale_fill_manual(values = setNames(CASE_COLORS, CASE_LABELS),
+                      name = "Cumulative Cases", drop = FALSE) +
     theme_void() +
     theme(legend.position = "right")
   
@@ -102,8 +105,7 @@ plot_cumulative <- function(gdf, annual_cumulative) {
 }
 
 # ---------------------------------------------------------------------------
-# Figure 1: study area / ecological clusters (Southern Forest vs Northern
-# Savannah), rest of country in neutral gray
+# Study area / ecological clusters
 # ---------------------------------------------------------------------------
 plot_cluster_highlight <- function(gdf) {
   gdf2 <- gdf %>%
@@ -117,9 +119,9 @@ plot_cluster_highlight <- function(gdf) {
               "Northern Savannah Cluster" = "#C0392B",
               "Other states (not in study)" = "#EAECEE")
   
-  centroids <- gdf2 |>
+  centroids <- gdf2 %>%
     dplyr::filter(NAME_1 %in% FOCAL_STATES) %>%
-    sf::st_centroid() %>%
+    sf::st_point_on_surface() %>%
     mutate(lon = sf::st_coordinates(.)[, 1], lat = sf::st_coordinates(.)[, 2])
   
   p <- ggplot(gdf2) +
@@ -135,11 +137,7 @@ plot_cluster_highlight <- function(gdf) {
   cat("Saved", file.path(FIG_DIR, "study_area_ecological_clusters.png"), "\n")
 }
 
-# ---------------------------------------------------------------------------
-# Run the figure generation
-# ---------------------------------------------------------------------------
 plot_cluster_highlight(gdf)
 plot_cumulative(gdf, annual_cumulative)
 plot_annual_panels(gdf, annual_long)
-
-cat("Spatial figures \n")
+cat("Spatial figures complete.\n")
