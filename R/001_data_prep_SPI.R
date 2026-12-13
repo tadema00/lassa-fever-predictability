@@ -1,12 +1,8 @@
 # ============================================================================
 # R/001_data_prep_SPI.R
-# Multi-Scale Standardized Precipitation Index (SPI-1, SPI-4, SPI-8) pipeline
-# + Rainfall interpolation sensitivity check (formerly 01a + 01b)
-#
-# SPI follows McKee et al. (1993), Guttman (1999), and Stagge et al. (2015),
-# using a 2018-2023 climatological reference period (strictly pre-evaluation
-# to avoid 2024-2025 leakage) with a +/-3 epi-week moving window (~42 obs/wk)
-# and center-of-probability-mass zero handling (H(0) = q / 2).
+# Self-contained data preparation, 1991-2020 seasonal zero-adjusted Gamma
+# calibration & diagnostics, SPI generation (SPI1w, SPI4w, SPI8w) for
+# 2018-2025, surveillance join, and annual concordance export.
 # ============================================================================
 
 if (file.exists("R/000_setup.R")) {
@@ -17,387 +13,517 @@ if (file.exists("R/000_setup.R")) {
   source(here::here("R", "000_setup.R"))
 }
 
+GAMMA_FIG_DIR <- file.path(FIG_DIR, "supp_gamma")
+dir.create(GAMMA_FIG_DIR, recursive = TRUE, showWarnings = FALSE)
+
 # ---------------------------------------------------------------------------
-# 1. Reshape wide weekly data into long State/Epi_Week/Year panel
+# 1. Read CHIRPS weekly rainfall (1991-2025) & Lassa surveillance (2018-2025)
 # ---------------------------------------------------------------------------
-weekly_data <- readxl::read_excel(WEEKLY_XLSX)
-glimpse(weekly_data)
-
-cases_long <- weekly_data %>%
-  dplyr::select(years, weeks, ends_with("_cases")) %>%
-  pivot_longer(cols = ends_with("_cases"), names_to = "State", values_to = "Cases") %>%
-  mutate(State = str_to_title(str_remove(State, "_cases")))
-
-rain_long <- weekly_data %>%
-  dplyr::select(years, weeks, ends_with("_rain_mm")) %>%
-  pivot_longer(cols = ends_with("_rain_mm"), names_to = "State", values_to = "Rainfall_mm") %>%
-  mutate(State = str_to_title(str_remove(State, "(_weekly)?_rain_mm")))
-
-weekly_raw <- cases_long %>%
-  mutate(across(c(years, weeks), as.integer)) %>%
-  inner_join(
-    rain_long %>% mutate(across(c(years, weeks), as.integer)),
-    by = c("years", "weeks", "State")
+chirps_raw <- readr::read_csv(CHIRPS, show_col_types = FALSE) %>%
+  dplyr::mutate(
+    state      = stringr::str_trim(state),
+    week_start = as.Date(week_start),
+    week_end   = as.Date(week_end)
   ) %>%
-  rename(Year = years, week_idx = weeks) %>%
-  mutate(Epi_Week = ((week_idx - 1) %% 52) + 1) %>%
-  filter(State %in% FOCAL_STATES) %>%
-  arrange(State, Year, week_idx)
+  dplyr::filter(state %in% FOCAL_STATES) %>%
+  dplyr::arrange(state, week_start, week_index)
 
-missing_states <- setdiff(FOCAL_STATES, unique(weekly_raw$State))
-if (length(missing_states) > 0) {
-  stop("The following focal states are missing from the weekly data: ",
-       paste(missing_states, collapse = ", "))
+lassa_raw <- readr::read_csv(Lassa, show_col_types = FALSE) %>%
+  dplyr::mutate(
+    state           = stringr::str_trim(state),
+    epi_year        = as.integer(epi_year),
+    epi_week        = as.integer(epi_week),
+    week_start_date = as.Date(week_start_date)
+  ) %>%
+  dplyr::filter(state %in% FOCAL_STATES) %>%
+  dplyr::arrange(state, week_start_date, epi_year, epi_week)
+
+# Verify focal states
+missing_chirps_states <- setdiff(FOCAL_STATES, unique(chirps_raw$state))
+if (length(missing_chirps_states) > 0) {
+  stop("Focal states missing from CHIRPS data: ", paste(missing_chirps_states, collapse = ", "))
+}
+missing_lassa_states <- setdiff(FOCAL_STATES, unique(lassa_raw$state))
+if (length(missing_lassa_states) > 0) {
+  stop("Focal states missing from Lassa data: ", paste(missing_lassa_states, collapse = ", "))
+}
+
+# Verify uniqueness, non-negativity, 7-day spacing, and Monday alignment
+if (anyDuplicated(chirps_raw[c("state", "week_start")]) > 0) {
+  stop("Duplicate (state, week_start) rows detected in CHIRPS_data.")
+}
+if (anyDuplicated(lassa_raw[c("state", "week_start_date")]) > 0) {
+  stop("Duplicate (state, week_start_date) rows detected in Lassa_data.")
+}
+if (any(chirps_raw$weekly_rainfall_mm < 0, na.rm = TRUE)) {
+  stop("Negative weekly_rainfall_mm detected in CHIRPS_data.")
+}
+
+chirps_audit <- chirps_raw %>%
+  dplyr::group_by(state) %>%
+  dplyr::arrange(week_start) %>%
+  dplyr::summarise(
+    records           = dplyr::n(),
+    distinct_weeks    = dplyr::n_distinct(week_start),
+    missing_rainfall  = sum(is.na(weekly_rainfall_mm)),
+    negative_rainfall = sum(weekly_rainfall_mm < 0, na.rm = TRUE),
+    incomplete_weeks  = sum(n_daily_images != 7),
+    non_7day_steps    = sum(as.integer(diff(week_start)) != 7L, na.rm = TRUE),
+    non_monday_starts = sum(lubridate::wday(week_start, week_start = 1) != 1),
+    .groups = "drop"
+  )
+print(chirps_audit)
+readr::write_csv(chirps_audit, file.path(TAB_DIR, "chirps_input_audit_1991_2025.csv"))
+
+if (any(chirps_audit$non_7day_steps > 0)) {
+  warning("Non-7-day gaps detected between consecutive CHIRPS week_start dates.")
 }
 
 # ---------------------------------------------------------------------------
-# 1b. Audit missingness & gap structure BEFORE imputation (Reviewer 1 #11)
+# 2. Compute 1-, 4-, and 8-week rainfall accumulations (1991-2025)
+#    and 365-day seasonal calendar index
 # ---------------------------------------------------------------------------
-audit_gaps <- function(x, max_gap = 3) {
-  is_na <- is.na(x)
-  n_na <- sum(is_na)
-  if (n_na == 0) {
-    return(tibble(
-      n_missing = 0L, max_gap_len = 0L,
-      n_short_gaps = 0L, n_weeks_short_interp = 0L,
-      n_long_gaps = 0L, n_weeks_long_zero = 0L
+chirps_acc <- chirps_raw %>%
+  dplyr::group_by(state) %>%
+  dplyr::arrange(week_start, week_index) %>%
+  dplyr::mutate(
+    SPI1w_rain = weekly_rainfall_mm,
+    SPI4w_rain = zoo::rollapply(weekly_rainfall_mm, width = 4L, FUN = sum, align = "right", fill = NA_real_),
+    SPI8w_rain = zoo::rollapply(weekly_rainfall_mm, width = 8L, FUN = sum, align = "right", fill = NA_real_),
+    calendar_day = lubridate::yday(week_start) -
+      dplyr::if_else(
+        lubridate::leap_year(week_start) & lubridate::month(week_start) > 2,
+        1L,
+        0L
+      )
+  ) %>%
+  dplyr::ungroup()
+
+# ---------------------------------------------------------------------------
+# 3. Seasonal Zero-Adjusted Gamma Calibration (1991-2020, 49-day window)
+# ---------------------------------------------------------------------------
+chirps_reference <- chirps_acc %>%
+  dplyr::filter(
+    week_start >= as.Date("1991-01-01"),
+    week_start <= as.Date("2020-12-31")
+  )
+
+reference_long <- chirps_reference %>%
+  dplyr::select(state, calendar_day, SPI1w_rain, SPI4w_rain, SPI8w_rain) %>%
+  tidyr::pivot_longer(
+    cols      = c(SPI1w_rain, SPI4w_rain, SPI8w_rain),
+    names_to  = "scale",
+    values_to = "rainfall"
+  ) %>%
+  dplyr::mutate(scale = stringr::str_remove(scale, "_rain")) %>%  # -> "SPI1w", "SPI4w", "SPI8w"
+  dplyr::filter(!is.na(rainfall))
+
+seasonal_samples <- reference_long %>%
+  dplyr::inner_join(
+    tidyr::expand_grid(
+      state      = unique(reference_long$state),
+      scale      = unique(reference_long$scale),
+      target_day = 1:365
+    ),
+    by = c("state", "scale"),
+    relationship = "many-to-many"
+  ) %>%
+  dplyr::mutate(
+    calendar_distance = pmin(
+      abs(calendar_day - target_day),
+      365 - abs(calendar_day - target_day)
+    )
+  ) %>%
+  dplyr::filter(calendar_distance <= 24)
+
+estimate_gamma <- function(x) {
+  x <- x[is.finite(x)]
+  x_positive <- x[x > 0]
+  
+  n_total    <- length(x)
+  n_zero     <- sum(x == 0)
+  n_positive <- length(x_positive)
+  q_zero     <- n_zero / n_total
+  
+  if (n_positive < 2) {
+    return(tibble::tibble(
+      n_total = n_total, n_zero = n_zero, n_positive = n_positive,
+      q_zero = q_zero, shape = NA_real_, rate = NA_real_,
+      fit_status = "Insufficient positive observations"
     ))
   }
-  r <- rle(is_na)
-  gap_lens <- r$lengths[r$values]
-  tibble(
-    n_missing            = as.integer(n_na),
-    max_gap_len          = as.integer(max(gap_lens)),
-    n_short_gaps         = as.integer(sum(gap_lens <= max_gap)),
-    n_weeks_short_interp = as.integer(sum(gap_lens[gap_lens <= max_gap])),
-    n_long_gaps          = as.integer(sum(gap_lens > max_gap)),
-    n_weeks_long_zero    = as.integer(sum(gap_lens[gap_lens > max_gap]))
-  )
-}
-
-missingness_summary <- weekly_raw %>%
-  group_by(State) %>%
-  arrange(Year, week_idx) %>%
-  summarise(
-    n_weeks = n(),
-    cases_audit = list(audit_gaps(Cases, max_gap = 3)),
-    n_missing_rain = sum(is.na(Rainfall_mm)),
-    pct_missing_rain = round(100 * n_missing_rain / n_weeks, 2),
-    max_rain_gap = if (all(!is.na(Rainfall_mm))) 0L else {
-      r <- rle(is.na(Rainfall_mm)); max(r$lengths[r$values])
-    },
-    .groups = "drop"
-  ) %>%
-  tidyr::unnest(cases_audit, names_sep = "_") %>%
-  mutate(pct_missing_cases = round(100 * cases_audit_n_missing / n_weeks, 2)) %>%
-  select(
-    State, n_weeks,
-    n_missing_cases = cases_audit_n_missing, pct_missing_cases,
-    max_case_gap = cases_audit_max_gap_len,
-    n_cases_short_interp = cases_audit_n_weeks_short_interp,
-    n_cases_long_zero = cases_audit_n_weeks_long_zero,
-    n_missing_rain, pct_missing_rain, max_rain_gap
-  )
-
-print(missingness_summary)
-write_csv(missingness_summary, file.path(TAB_DIR, "data_missingness_interpolation_summary.csv"))
-
-# ---------------------------------------------------------------------------
-# 2. Fill short case-reporting gaps (<=3 weeks, linear interpolation);
-#    longer absences -> 0 ("true epidemiological silence")
-# ---------------------------------------------------------------------------
-fill_short_gaps <- function(x, max_gap = 3) {
-  n <- length(x)
-  is_na <- is.na(x)
-  if (!any(is_na)) return(x)
-  r <- rle(is_na)
-  idx_end <- cumsum(r$lengths)
-  idx_start <- idx_end - r$lengths + 1
-  out <- x
-  for (i in seq_along(r$lengths)) {
-    if (r$values[i] && r$lengths[i] <= max_gap) {
-      s <- idx_start[i]; e <- idx_end[i]
-      lo <- if (s > 1) x[s - 1] else NA
-      hi <- if (e < n) x[e + 1] else NA
-      if (!is.na(lo) && !is.na(hi)) {
-        out[s:e] <- approx(x = c(s - 1, e + 1), y = c(lo, hi), xout = s:e)$y
-      }
-    } else if (r$values[i]) {
-      s <- idx_start[i]; e <- idx_end[i]
-      out[s:e] <- 0
-    }
-  }
-  out
-}
-
-weekly <- weekly_raw %>%
-  group_by(State) %>%
-  arrange(Year, week_idx) %>%
-  mutate(Cases = fill_short_gaps(Cases), week_idx = row_number()) %>%
-  ungroup()
-
-# ---------------------------------------------------------------------------
-# 3. Rainfall interpolation & multi-scale accumulated precipitation (1, 4, 8 weeks)
-# ---------------------------------------------------------------------------
-weekly <- weekly %>%
-  group_by(State) %>%
-  arrange(Year, week_idx) %>%
-  mutate(Rainfall_mm = zoo::na.approx(Rainfall_mm, na.rm = FALSE)) %>%
-  mutate(
-    Rainfall_mm = zoo::na.locf(Rainfall_mm, na.rm = FALSE),
-    Rainfall_mm = zoo::na.locf(Rainfall_mm, fromLast = TRUE, na.rm = FALSE)
-  ) %>%
-  mutate(
-    Rain_acc_1 = Rainfall_mm,
-    Rain_acc_4 = zoo::rollapply(Rainfall_mm, width = 4, FUN = sum, align = "right", fill = NA),
-    Rain_acc_8 = zoo::rollapply(Rainfall_mm, width = 8, FUN = sum, align = "right", fill = NA)
-  ) %>%
-  ungroup()
-
-# ---------------------------------------------------------------------------
-# 4. Precomputed Baseline Parameter Table (+/-3 Weeks / ~42 Observations Window)
-#    Strictly restricted to 2018-2023 training period.
-# ---------------------------------------------------------------------------
-build_baseline_parameters <- function(df, scales = c(1, 4, 8), ref_start = 2018, ref_end = 2023) {
-  ref_data <- df %>% filter(Year >= ref_start & Year <= ref_end)
-  states <- unique(df$State)
-  weeks <- 1:52
   
-  baseline_list <- vector("list", length(states) * length(scales) * length(weeks))
-  idx <- 1
+  mean_positive <- mean(x_positive)
+  s <- log(mean_positive) - mean(log(x_positive))
   
-  for (st in states) {
-    df_st <- ref_data %>% filter(State == st)
-    
-    for (sc in scales) {
-      acc_col <- paste0("Rain_acc_", sc)
-      
-      for (w in weeks) {
-        raw_neigh <- seq(w - 3, w + 3)
-        neighbor_weeks <- ((raw_neigh - 1) %% 52) + 1
-        
-        sample_vals <- df_st %>%
-          filter(Epi_Week %in% neighbor_weeks) %>%
-          pull(.data[[acc_col]])
-        
-        sample_vals <- sample_vals[!is.na(sample_vals)]
-        n_total <- length(sample_vals)
-        
-        if (n_total == 0) {
-          baseline_list[[idx]] <- tibble(
-            State = st, Scale = sc, Epi_Week = w,
-            shape = NA_real_, rate = NA_real_, q = NA_real_,
-            n_total = 0L, n_zero = 0L, method = "none",
-            ad_stat = NA_real_, ad_pval = NA_real_,
-            empirical_fn = list(NULL)
-          )
-          idx <- idx + 1
-          next
-        }
-        
-        zeros <- sample_vals == 0
-        n_zeros <- sum(zeros)
-        q_val <- n_zeros / n_total
-        non_zero <- sample_vals[!zeros]
-        
-        shape_est <- NA_real_
-        rate_est <- NA_real_
-        fit_method <- "none"
-        ad_stat <- NA_real_
-        ad_pval <- NA_real_
-        emp_fn <- if (length(non_zero) > 0) ecdf(non_zero) else NULL
-        
-        if (length(non_zero) >= 2 && sd(non_zero) > 0) {
-          fit_res <- tryCatch({
-            fit <- MASS::fitdistr(non_zero, densfun = "gamma", lower = c(0.001, 0.001))
-            list(shape = fit$estimate["shape"], rate = fit$estimate["rate"])
-          }, error = function(e) NULL)
-          
-          if (!is.null(fit_res)) {
-            shape_est <- fit_res$shape
-            rate_est <- fit_res$rate
-            fit_method <- "MLE"
-          } else {
-            mean_nz <- mean(non_zero)
-            var_nz <- var(non_zero)
-            if (var_nz > 0 && mean_nz > 0) {
-              shape_est <- (mean_nz^2) / var_nz
-              scale_mom <- var_nz / mean_nz
-              rate_est <- 1.0 / scale_mom
-              fit_method <- "MoM"
-            }
-          }
-          
-          if (!is.na(shape_est) && shape_est > 0 && rate_est > 0) {
-            ad_test <- tryCatch({
-              goftest::ad.test(non_zero, "pgamma", shape = shape_est, rate = rate_est)
-            }, error = function(e) NULL)
-            
-            if (!is.null(ad_test)) {
-              ad_stat <- ad_test$statistic
-              ad_pval <- ad_test$p.value
-            }
-          }
-        }
-        
-        baseline_list[[idx]] <- tibble(
-          State = st, Scale = sc, Epi_Week = w,
-          shape = shape_est, rate = rate_est, q = q_val,
-          n_total = as.integer(n_total), n_zero = as.integer(n_zeros),
-          method = fit_method, ad_stat = ad_stat, ad_pval = ad_pval,
-          empirical_fn = list(emp_fn)
-        )
-        idx <- idx + 1
-      }
-    }
+  if (!is.finite(s) || s <= 0) {
+    return(tibble::tibble(
+      n_total = n_total, n_zero = n_zero, n_positive = n_positive,
+      q_zero = q_zero, shape = NA_real_, rate = NA_real_,
+      fit_status = "Invalid Gamma estimation statistic"
+    ))
   }
   
-  bind_rows(baseline_list)
+  f <- function(k) log(k) - digamma(k) - s
+  
+  shape_hat <- tryCatch(
+    uniroot(f, interval = c(1e-6, 1e7))$root,
+    error = function(e) NA_real_
+  )
+  
+  if (!is.finite(shape_hat)) {
+    return(tibble::tibble(
+      n_total = n_total, n_zero = n_zero, n_positive = n_positive,
+      q_zero = q_zero, shape = NA_real_, rate = NA_real_,
+      fit_status = "Estimation failed"
+    ))
+  }
+  
+  tibble::tibble(
+    n_total    = n_total,
+    n_zero     = n_zero,
+    n_positive = n_positive,
+    q_zero     = q_zero,
+    shape      = shape_hat,
+    rate       = shape_hat / mean_positive,
+    fit_status = "Converged"
+  )
 }
 
-cat("\nBuilding baseline parameters with +/-3 week window (2018-2023)...\n")
-baseline_params <- build_baseline_parameters(weekly)
+cat("\nFitting 1991-2020 seasonal zero-adjusted Gamma models (49-day circular window)...\n")
+gamma_fits <- seasonal_samples %>%
+  dplyr::group_by(state, scale, target_day) %>%
+  dplyr::group_modify(~ estimate_gamma(.x$rainfall)) %>%
+  dplyr::ungroup()
 
-baseline_export <- baseline_params %>% select(-empirical_fn)
-write_csv(baseline_export, file.path(TAB_DIR, "spi_baseline_parameters.csv"))
-
-fitting_convergence <- baseline_params %>%
-  group_by(Scale, State, method) %>%
-  summarise(count = n(), .groups = "drop") %>%
-  group_by(Scale, State) %>%
-  mutate(pct = 100 * count / sum(count))
-
-write_csv(fitting_convergence, file.path(TAB_DIR, "spi_fitting_convergence_by_state.csv"))
-
-# ---------------------------------------------------------------------------
-# 5. Compute SPI-1, SPI-4, SPI-8 using shared compute_spi_from_baseline()
-# ---------------------------------------------------------------------------
-weekly <- compute_spi_from_baseline(weekly, baseline_params, 1)
-weekly <- compute_spi_from_baseline(weekly, baseline_params, 4)
-weekly <- compute_spi_from_baseline(weekly, baseline_params, 8)
-
-missing_spi_report <- weekly %>%
-  group_by(State) %>%
-  summarise(
-    Missing_SPI1 = sum(is.na(SPI_1)),
-    Missing_SPI4 = sum(is.na(SPI_4)),
-    Missing_SPI8 = sum(is.na(SPI_8)),
-    .groups = "drop"
-  )
-write_csv(missing_spi_report, file.path(TAB_DIR, "spi_missing_counts_by_state.csv"))
-
-# ---------------------------------------------------------------------------
-# 6. Validation & Target Benchmarking (2018-2023)
-# ---------------------------------------------------------------------------
-ref_subset <- weekly %>% filter(Year <= 2023)
-
-state_spi_validation <- ref_subset %>%
-  group_by(State) %>%
-  summarise(
-    SPI1_Mean = mean(SPI_1, na.rm = TRUE), SPI1_SD = sd(SPI_1, na.rm = TRUE),
-    SPI1_Pass = abs(SPI1_Mean) < 0.1 && abs(SPI1_SD - 1.0) < 0.1,
-    SPI4_Mean = mean(SPI_4, na.rm = TRUE), SPI4_SD = sd(SPI_4, na.rm = TRUE),
-    SPI4_Pass = abs(SPI4_Mean) < 0.1 && abs(SPI4_SD - 1.0) < 0.1,
-    SPI8_Mean = mean(SPI_8, na.rm = TRUE), SPI8_SD = sd(SPI_8, na.rm = TRUE),
-    SPI8_Pass = abs(SPI8_Mean) < 0.1 && abs(SPI8_SD - 1.0) < 0.1,
-    .groups = "drop"
-  )
-
-print(state_spi_validation)
-write_csv(state_spi_validation, file.path(TAB_DIR, "state_spi_validation_targets.csv"))
-
-# ---------------------------------------------------------------------------
-# 7. Global Diagnostic Summary Table
-# ---------------------------------------------------------------------------
-diagnostic_summary <- tibble(
-  Scale = character(), Mean = numeric(), SD = numeric(),
-  Skewness = numeric(), Kurtosis = numeric(),
-  `Median AD p-value` = numeric(), `% AD Pass (p>0.05)` = numeric(),
-  `MLE success (%)` = numeric()
+# Verify complete state-scale-calendar-day calibration coverage and convergence
+expected_keys <- tidyr::expand_grid(
+  state      = FOCAL_STATES,
+  scale      = c("SPI1w", "SPI4w", "SPI8w"),
+  target_day = 1:365
 )
 
-for (sc in c(1, 4, 8)) {
-  col_name <- paste0("SPI_", sc)
-  vals <- ref_subset[[col_name]]
-  vals <- vals[!is.na(vals)]
-  
-  base_sc <- baseline_params %>% filter(Scale == sc)
-  med_ad_p <- median(base_sc$ad_pval, na.rm = TRUE)
-  pct_pass <- 100 * sum(base_sc$ad_pval > 0.05, na.rm = TRUE) / sum(!is.na(base_sc$ad_pval))
-  mle_succ <- 100 * sum(base_sc$method == "MLE", na.rm = TRUE) / nrow(base_sc)
-  
-  diagnostic_summary <- bind_rows(diagnostic_summary, tibble(
-    Scale = paste0("SPI-", sc),
-    Mean = round(mean(vals), 2),
-    SD = round(sd(vals), 2),
-    Skewness = round(e1071::skewness(vals), 2),
-    Kurtosis = round(e1071::kurtosis(vals), 2),
-    `Median AD p-value` = round(med_ad_p, 2),
-    `% AD Pass (p>0.05)` = round(pct_pass, 1),
-    `MLE success (%)` = round(mle_succ, 1)
-  ))
-}
-
-print(diagnostic_summary)
-write_csv(diagnostic_summary, file.path(TAB_DIR, "spi_global_diagnostic_summary.csv"))
-
-# ---------------------------------------------------------------------------
-# 8. Normal Q-Q Plots
-# ---------------------------------------------------------------------------
-dir.create(file.path(FIG_DIR, "supp_qq"), showWarnings = FALSE, recursive = TRUE)
-
-for (st in FOCAL_STATES) {
-  for (sc in c(1, 4, 8)) {
-    col_name <- paste0("SPI_", sc)
-    df_qq <- ref_subset %>% filter(State == st) %>% select(val = all_of(col_name)) %>% drop_na()
-    
-    p <- ggplot(df_qq, aes(sample = val)) +
-      stat_qq(color = "#2c3e50", alpha = 0.6) +
-      stat_qq_line(color = "#e74c3c", linetype = "dashed", linewidth = 1) +
-      labs(
-        title = sprintf("Normal Q-Q Plot: SPI-%d (%s)", sc, st),
-        subtitle = "Climatological Reference Period (2018-2023)",
-        x = "Theoretical Quantiles",
-        y = "Sample Quantiles"
-      ) +
-      theme_bw(base_size = 12) +
-      theme(
-        plot.title = element_text(face = "bold", size = 14),
-        plot.subtitle = element_text(color = "gray40", size = 10)
-      )
-    
-    ggsave(file.path(FIG_DIR, "supp_qq", sprintf("SPI_QQ_SPI%d_%s.pdf", sc, st)),
-           p, width = 6, height = 5)
-  }
-}
-
-# ---------------------------------------------------------------------------
-# 9. Annual Panel, National Integrity, & Full 2018-2025 Focal State Concordance
-# ---------------------------------------------------------------------------
-annual_raw <- readxl::read_excel(ANNUAL_XLSX) %>% rename_with(str_trim)
-
-annual <- annual_raw %>%
-  mutate(across(where(is.numeric), ~ replace_na(.x, 0))) %>%
-  filter(State != "Total", State != "Jos") %>%
-  mutate(State = if_else(State == "Fct", "Federal Capital Territory", State))
-
-year_cols <- str_subset(names(annual), "^Cumulative Confirmed_")
-
-annual_long <- annual %>%
-  select(State, all_of(year_cols)) %>%
-  pivot_longer(-State, names_to = "Year", values_to = "Cases") %>%
-  mutate(
-    Year  = as.integer(str_extract(Year, "\\d{4}")),
-    Cases = replace_na(Cases, 0)
+missing_gamma_keys <- expected_keys %>%
+  dplyr::anti_join(
+    gamma_fits %>% dplyr::distinct(state, scale, target_day),
+    by = c("state", "scale", "target_day")
   )
 
-annual_cumulative <- annual %>% select(State, Total)
-total_row <- annual_raw %>% filter(`S/N` == "Total") %>% slice(1)
+if (nrow(missing_gamma_keys) > 0) {
+  print(missing_gamma_keys)
+  stop("Incomplete Gamma calibration coverage.")
+}
+if (anyDuplicated(gamma_fits[c("state", "scale", "target_day")]) > 0) {
+  stop("Duplicate Gamma calibration parameter combinations detected.")
+}
+if (any(gamma_fits$fit_status != "Converged")) {
+  warning("Non-converged Gamma fits detected; inspect gamma_fits.")
+}
+
+saveRDS(gamma_fits, file.path(OUT_DIR, "gamma_fits_1991_2020.rds"))
+readr::write_csv(gamma_fits, file.path(TAB_DIR, "gamma_fits_1991_2020.csv"))
+
+# ---------------------------------------------------------------------------
+# 4. Gamma Calibration Diagnostics (Support, Zero Bounds, Empirical KS, Plots)
+# ---------------------------------------------------------------------------
+gamma_sample_summary <- gamma_fits %>%
+  dplyr::group_by(state, scale) %>%
+  dplyr::summarise(
+    total_windows             = dplyr::n(),
+    converged                 = sum(fit_status == "Converged"),
+    minimum_total_n           = min(n_total),
+    minimum_positive_n        = min(n_positive),
+    median_positive_n         = median(n_positive),
+    maximum_positive_n        = max(n_positive),
+    minimum_positive_fraction = round(min(n_positive / n_total), 4),
+    minimum_shape             = round(min(shape, na.rm = TRUE), 4),
+    maximum_shape             = round(max(shape, na.rm = TRUE), 4),
+    minimum_rate              = round(min(rate, na.rm = TRUE), 5),
+    maximum_rate              = round(max(rate, na.rm = TRUE), 4),
+    .groups = "drop"
+  )
+readr::write_csv(gamma_sample_summary, file.path(TAB_DIR, "gamma_calibration_sample_summary.csv"))
+
+zero_spi_summary <- gamma_fits %>%
+  dplyr::mutate(
+    zero_SPI = dplyr::if_else(q_zero > 0, stats::qnorm(q_zero / 2), NA_real_)
+  ) %>%
+  dplyr::group_by(state, scale) %>%
+  dplyr::summarise(
+    maximum_zero_probability = round(max(q_zero), 4),
+    minimum_zero_SPI = if (all(is.na(zero_SPI))) NA_real_ else round(min(zero_SPI, na.rm = TRUE), 3),
+    maximum_zero_SPI = if (all(is.na(zero_SPI))) NA_real_ else round(max(zero_SPI, na.rm = TRUE), 3),
+    .groups = "drop"
+  )
+readr::write_csv(zero_spi_summary, file.path(TAB_DIR, "gamma_zero_probability_spi_bounds.csv"))
+
+calculate_ks_distance <- function(x, shape, rate) {
+  x <- x[is.finite(x) & x > 0]
+  x_unique <- sort(unique(x))
+  if (length(x) < 2 || length(x_unique) < 2 || is.na(shape) || is.na(rate)) {
+    return(NA_real_)
+  }
+  empirical_right <- vapply(x_unique, function(v) mean(x <= v), numeric(1))
+  empirical_left  <- vapply(x_unique, function(v) mean(x < v), numeric(1))
+  theoretical     <- stats::pgamma(x_unique, shape = shape, rate = rate)
+  max(abs(empirical_right - theoretical), abs(empirical_left - theoretical))
+}
+
+gamma_diagnostics <- seasonal_samples %>%
+  dplyr::inner_join(gamma_fits, by = c("state", "scale", "target_day")) %>%
+  dplyr::group_by(state, scale, target_day) %>%
+  dplyr::summarise(
+    n_positive   = sum(rainfall > 0),
+    ks_statistic = calculate_ks_distance(rainfall, dplyr::first(shape), dplyr::first(rate)),
+    .groups      = "drop"
+  )
+
+gamma_ks_overview <- gamma_diagnostics %>%
+  dplyr::group_by(state, scale) %>%
+  dplyr::summarise(
+    mean_KS       = round(mean(ks_statistic, na.rm = TRUE), 4),
+    median_KS     = round(median(ks_statistic, na.rm = TRUE), 4),
+    upper_90th_KS = round(stats::quantile(ks_statistic, 0.90, na.rm = TRUE), 4),
+    maximum_KS    = round(max(ks_statistic, na.rm = TRUE), 4),
+    minimum_KS    = round(min(ks_statistic, na.rm = TRUE), 4),
+    .groups       = "drop"
+  ) %>%
+  dplyr::arrange(scale, dplyr::desc(median_KS))
+print(gamma_ks_overview, n = Inf)
+readr::write_csv(gamma_ks_overview, file.path(TAB_DIR, "gamma_ks_diagnostic_summary.csv"))
+
+weakest_gamma_fits <- gamma_diagnostics %>%
+  dplyr::arrange(dplyr::desc(ks_statistic)) %>%
+  dplyr::slice_head(n = 15)
+readr::write_csv(weakest_gamma_fits, file.path(TAB_DIR, "gamma_weakest_ks_windows.csv"))
+
+# Quantile comparison for the weakest wet/dry diagnostic windows
+selected_windows <- tibble::tibble(
+  state      = c("Bauchi", "Taraba", "Plateau"),
+  scale      = c("SPI8w", "SPI1w", "SPI8w"),
+  target_day = c(365L, 287L, 2L)
+)
+
+quantile_comparison <- purrr::pmap_dfr(
+  selected_windows[1:2, ],
+  function(state, scale, target_day) {
+    x <- seasonal_samples %>%
+      dplyr::filter(
+        .data$state == .env$state,
+        .data$scale == .env$scale,
+        .data$target_day == .env$target_day,
+        .data$rainfall > 0
+      ) %>%
+      dplyr::pull(rainfall)
+    
+    fit <- gamma_fits %>%
+      dplyr::filter(
+        .data$state == .env$state,
+        .data$scale == .env$scale,
+        .data$target_day == .env$target_day
+      )
+    
+    probs <- c(0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99)
+    obs_q <- stats::quantile(x, probs = probs, names = FALSE)
+    gam_q <- stats::qgamma(probs, shape = fit$shape, rate = fit$rate)
+    
+    tibble::tibble(
+      state = state, scale = scale, target_day = target_day,
+      probability = probs, observed_quantile = obs_q,
+      gamma_quantile = gam_q, difference = obs_q - gam_q
+    )
+  }
+)
+readr::write_csv(quantile_comparison, file.path(TAB_DIR, "gamma_quantile_comparison_weakest.csv"))
+
+# Diagnostic plots
+p_ks_seasonal <- ggplot2::ggplot(gamma_diagnostics, ggplot2::aes(x = target_day, y = ks_statistic)) +
+  ggplot2::geom_line(linewidth = 0.55, colour = "steelblue4") +
+  ggplot2::facet_grid(scale ~ state, scales = "free_y") +
+  ggplot2::scale_x_continuous(
+    breaks = c(1, 32, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335),
+    labels = month.abb
+  ) +
+  ggplot2::labs(
+    title = "Seasonal Variation in Gamma Distribution Fit (1991-2020)",
+    x = "Calendar month", y = "Empirical KS distance"
+  ) +
+  ggplot2::theme_bw() +
+  ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 45, hjust = 1, size = 7),
+                 strip.text = ggplot2::element_text(size = 8),
+                 plot.title = ggplot2::element_text(hjust = 0.5))
+
+ggplot2::ggsave(file.path(GAMMA_FIG_DIR, "gamma_seasonal_ks_variation.png"),
+                p_ks_seasonal, width = 12, height = 6.5, dpi = 300)
+
+p_zero_heat <- ggplot2::ggplot(gamma_fits, ggplot2::aes(x = target_day, y = state, fill = q_zero)) +
+  ggplot2::geom_tile() +
+  ggplot2::facet_wrap(~ scale, ncol = 1) +
+  ggplot2::scale_fill_gradient(low = "white", high = "darkblue", limits = c(0, 1)) +
+  ggplot2::scale_x_continuous(breaks = seq(1, 365, by = 30)) +
+  ggplot2::labs(
+    title = "Seasonal Probability of Zero Rainfall (1991-2020)",
+    x = "Calendar day", y = "State", fill = "Zero probability"
+  ) +
+  ggplot2::theme_minimal() +
+  ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 45, hjust = 1))
+
+ggplot2::ggsave(file.path(GAMMA_FIG_DIR, "gamma_zero_probability_heatmap.png"),
+                p_zero_heat, width = 10, height = 7, dpi = 300)
+
+qq_plots <- purrr::pmap(selected_windows, function(state, scale, target_day) {
+  x <- seasonal_samples %>%
+    dplyr::filter(.data$state == .env$state, .data$scale == .env$scale,
+                  .data$target_day == .env$target_day, .data$rainfall > 0) %>%
+    dplyr::pull(rainfall) %>%
+    sort()
+  fit <- gamma_fits %>%
+    dplyr::filter(.data$state == .env$state, .data$scale == .env$scale,
+                  .data$target_day == .env$target_day)
+  qq_df <- tibble::tibble(
+    theoretical = stats::qgamma(stats::ppoints(length(x)), shape = fit$shape, rate = fit$rate),
+    observed    = x
+  )
+  ggplot2::ggplot(qq_df, ggplot2::aes(x = theoretical, y = observed)) +
+    ggplot2::geom_point(alpha = 0.65) +
+    ggplot2::geom_abline(intercept = 0, slope = 1, linetype = "dashed") +
+    ggplot2::labs(
+      title = paste(state, scale, "Day", target_day),
+      x = "Theoretical Gamma quantiles", y = "Observed positive rainfall (mm)"
+    ) +
+    ggplot2::theme_minimal()
+})
+
+p_qq_combined <- patchwork::wrap_plots(qq_plots, ncol = 3)
+ggplot2::ggsave(file.path(GAMMA_FIG_DIR, "gamma_qq_weakest_windows.png"),
+                p_qq_combined, width = 12, height = 4.2, dpi = 300)
+
+# ---------------------------------------------------------------------------
+# 5. Compute SPI1w, SPI4w, SPI8w using compute_spi_from_gamma()
+# ---------------------------------------------------------------------------
+chirps_spi_full <- compute_spi_from_gamma(
+  df         = chirps_acc,
+  gamma_fits = gamma_fits,
+  scales     = c("SPI1w", "SPI4w", "SPI8w")
+)
+
+# ---------------------------------------------------------------------------
+# 6. Restrict SPI series to 2018-2025 & join to primary Lassa surveillance
+# ---------------------------------------------------------------------------
+chirps_spi_2018_2025 <- chirps_spi_full %>%
+  dplyr::filter(week_start >= as.Date("2018-01-01") & week_start <= as.Date("2025-12-31")) %>%
+  dplyr::select(
+    state,
+    week_start,
+    week_end,
+    week_index,
+    calendar_day,
+    chirps_weekly_rainfall_mm = weekly_rainfall_mm,
+    SPI1w_rain,
+    SPI4w_rain,
+    SPI8w_rain,
+    SPI1w_SPI,
+    SPI4w_SPI,
+    SPI8w_SPI
+  )
+
+unmatched_surveillance <- lassa_raw %>%
+  dplyr::anti_join(
+    chirps_spi_2018_2025,
+    by = c("state", "week_start_date" = "week_start")
+  )
+
+if (nrow(unmatched_surveillance) > 0) {
+  message("Sample unmatched surveillance dates:")
+  print(head(unmatched_surveillance %>% dplyr::select(state, epi_year, epi_week, week_start_date), 10))
+  stop(nrow(unmatched_surveillance),
+       " rows in Lassa_data did not match CHIRPS week_start dates. Check weekday alignment.")
+}
+
+weekly_spi <- lassa_raw %>%
+  dplyr::left_join(
+    chirps_spi_2018_2025,
+    by = c("state", "week_start_date" = "week_start")
+  ) %>%
+  dplyr::arrange(state, week_start_date, epi_year, epi_week)
+
+if (nrow(weekly_spi) != nrow(lassa_raw)) {
+  stop("Unexpected change in record count after joining SPI to surveillance data.")
+}
+if (anyDuplicated(weekly_spi[c("state", "week_start_date")]) > 0) {
+  stop("Duplicate state-week records detected after SPI join.")
+}
+if (any(is.na(weekly_spi$SPI1w_SPI))) warning("Missing SPI1w values detected after joining.")
+if (any(is.na(weekly_spi$SPI4w_SPI))) warning("Missing SPI4w values detected after joining.")
+if (any(is.na(weekly_spi$SPI8w_SPI))) warning("Missing SPI8w values detected after joining.")
+
+# ---------------------------------------------------------------------------
+# 7. Coverage, missingness, and SPI descriptive summaries (2018-2025)
+# ---------------------------------------------------------------------------
+coverage_summary <- weekly_spi %>%
+  dplyr::group_by(state) %>%
+  dplyr::summarise(
+    n_weeks           = dplyr::n(),
+    first_week        = min(week_start_date),
+    last_week         = max(week_start_date),
+    n_missing_cases   = sum(is.na(cases)),
+    pct_missing_cases = round(100 * n_missing_cases / n_weeks, 2),
+    n_missing_rain    = sum(is.na(chirps_weekly_rainfall_mm)),
+    n_missing_SPI1w   = sum(is.na(SPI1w_SPI)),
+    n_missing_SPI4w   = sum(is.na(SPI4w_SPI)),
+    n_missing_SPI8w   = sum(is.na(SPI8w_SPI)),
+    .groups = "drop"
+  )
+
+print(coverage_summary)
+readr::write_csv(coverage_summary, file.path(TAB_DIR, "data_coverage_spi_summary.csv"))
+
+spi_descriptive_summary <- weekly_spi %>%
+  dplyr::select(state, SPI1w_SPI, SPI4w_SPI, SPI8w_SPI) %>%
+  tidyr::pivot_longer(cols = c(SPI1w_SPI, SPI4w_SPI, SPI8w_SPI),
+                      names_to = "scale", values_to = "spi") %>%
+  dplyr::group_by(state, scale) %>%
+  dplyr::summarise(
+    n        = sum(!is.na(spi)),
+    mean     = round(mean(spi, na.rm = TRUE), 3),
+    sd       = round(sd(spi, na.rm = TRUE), 3),
+    min      = round(min(spi, na.rm = TRUE), 3),
+    median   = round(median(spi, na.rm = TRUE), 3),
+    max      = round(max(spi, na.rm = TRUE), 3),
+    skewness = round(e1071::skewness(spi, na.rm = TRUE), 3),
+    .groups  = "drop"
+  )
+
+print(spi_descriptive_summary, n = Inf)
+readr::write_csv(spi_descriptive_summary, file.path(TAB_DIR, "spi_descriptive_summary_2018_2025.csv"))
+
+# ---------------------------------------------------------------------------
+# 8. Annual panel, national integrity, & 2018-2025 focal state concordance
+# ---------------------------------------------------------------------------
+annual_raw <- readxl::read_excel(ANNUAL_XLSX) %>% dplyr::rename_with(stringr::str_trim)
+
+annual <- annual_raw %>%
+  dplyr::mutate(dplyr::across(where(is.numeric), ~ tidyr::replace_na(.x, 0))) %>%
+  dplyr::filter(State != "Total", State != "Jos") %>%
+  dplyr::mutate(State = dplyr::if_else(State == "Fct", "Federal Capital Territory", State))
+
+year_cols <- stringr::str_subset(names(annual), "^Cumulative Confirmed_")
+
+annual_long <- annual %>%
+  dplyr::select(State, dplyr::all_of(year_cols)) %>%
+  tidyr::pivot_longer(-State, names_to = "Year", values_to = "Cases") %>%
+  dplyr::mutate(
+    Year  = as.integer(stringr::str_extract(Year, "\\d{4}")),
+    Cases = tidyr::replace_na(Cases, 0)
+  )
+
+annual_cumulative <- annual %>% dplyr::select(State, Total)
+total_row <- annual_raw %>% dplyr::filter(`S/N` == "Total") %>% dplyr::slice(1)
 
 integrity_check <- annual_long %>%
-  group_by(Year) %>%
-  summarise(computed_total = sum(Cases), .groups = "drop") %>%
-  mutate(
+  dplyr::group_by(Year) %>%
+  dplyr::summarise(computed_total = sum(Cases), .groups = "drop") %>%
+  dplyr::mutate(
     reported_total = sapply(Year, function(y) {
       col <- paste0("Cumulative Confirmed_", y)
       if (col %in% names(total_row)) total_row[[col]] else NA_real_
@@ -405,101 +531,42 @@ integrity_check <- annual_long %>%
     discrepancy = computed_total - reported_total
   )
 
-write_csv(integrity_check, file.path(TAB_DIR, "national_total_integrity_check.csv"))
+readr::write_csv(integrity_check, file.path(TAB_DIR, "national_total_integrity_check.csv"))
 print(integrity_check)
 
-# Concordance between weekly compiled sums and NCDC annual totals (ALL 2018-2025)
-weekly_annual_sums <- weekly %>%
-  group_by(State, Year) %>%
-  summarise(Weekly_Sum = sum(Cases, na.rm = TRUE), .groups = "drop")
+weekly_annual_sums <- weekly_spi %>%
+  dplyr::group_by(State = state, Year = epi_year) %>%
+  dplyr::summarise(Weekly_Sum = sum(cases, na.rm = TRUE), .groups = "drop")
 
 focal_concordance <- annual_long %>%
-  filter(State %in% FOCAL_STATES) %>%
-  rename(NCDC_Annual = Cases) %>%
-  full_join(weekly_annual_sums, by = c("State", "Year")) %>%
-  mutate(
+  dplyr::filter(State %in% FOCAL_STATES) %>%
+  dplyr::rename(NCDC_Annual = Cases) %>%
+  dplyr::full_join(weekly_annual_sums, by = c("State", "Year")) %>%
+  dplyr::mutate(
     Difference = Weekly_Sum - NCDC_Annual,
-    Pct_Diff = if_else(NCDC_Annual > 0, round(100 * Difference / NCDC_Annual, 2), NA_real_)
+    Pct_Diff   = dplyr::if_else(NCDC_Annual > 0, round(100 * Difference / NCDC_Annual, 2), NA_real_)
   ) %>%
-  arrange(Year, State)
+  dplyr::arrange(Year, State)
 
 print(focal_concordance, n = Inf)
-write_csv(focal_concordance, file.path(TAB_DIR, "focal_states_annual_concordance_2018_2025.csv"))
+readr::write_csv(focal_concordance, file.path(TAB_DIR, "focal_states_annual_concordance_2018_2025.csv"))
 
 # ---------------------------------------------------------------------------
-# Save prepared data
+# 9. Export prepared datasets
 # ---------------------------------------------------------------------------
+readr::write_csv(weekly_spi, file.path(TAB_DIR, "lassa_spi_weekly_2018_2025.csv"))
+
 saveRDS(
   list(
-    weekly            = weekly,
-    weekly_original   = weekly_raw,
-    baseline_params   = baseline_params,
+    weekly_spi        = weekly_spi,
+    chirps_spi_full   = chirps_spi_full,
+    gamma_fits        = gamma_fits,
+    gamma_diagnostics = gamma_diagnostics,
     annual_long       = annual_long,
-    annual_cumulative = annual_cumulative
+    annual_cumulative = annual_cumulative,
+    baseline_source   = list(source = "CHIRPS v2.0 1991-2020 seasonal zero-adjusted Gamma (49-day window)", start = 1991L, end = 2020L)
   ),
   file.path(OUT_DIR, "prepared_data.rds")
 )
-cat("\nData preparation completed.\n")
 
-# ============================================================================
-# 01b. Rainfall Interpolation Sensitivity Check (on prepared_data.rds)
-# ============================================================================
-weekly_original_spi <- weekly_raw %>%
-  group_by(State) %>%
-  arrange(Year, week_idx) %>%
-  mutate(
-    Rain_acc_1 = Rainfall_mm,
-    Rain_acc_4 = zoo::rollapply(Rainfall_mm, width = 4, FUN = sum, align = "right", fill = NA),
-    Rain_acc_8 = zoo::rollapply(Rainfall_mm, width = 8, FUN = sum, align = "right", fill = NA)
-  ) %>%
-  ungroup()
-
-weekly_original_spi <- compute_spi_from_baseline(weekly_original_spi, baseline_params, 1)
-weekly_original_spi <- compute_spi_from_baseline(weekly_original_spi, baseline_params, 4)
-weekly_original_spi <- compute_spi_from_baseline(weekly_original_spi, baseline_params, 8)
-
-compare_one_state_spi <- function(st) {
-  d_orig <- weekly_original_spi %>% filter(State == st) %>% arrange(Year, week_idx)
-  d_int  <- weekly              %>% filter(State == st) %>% arrange(Year, week_idx)
-  
-  tibble(
-    State = st,
-    SPI1_mean_orig = mean(d_orig$SPI_1, na.rm = TRUE),
-    SPI1_mean_int  = mean(d_int$SPI_1, na.rm = TRUE),
-    SPI1_sd_orig   = sd(d_orig$SPI_1, na.rm = TRUE),
-    SPI1_sd_int    = sd(d_int$SPI_1, na.rm = TRUE),
-    SPI4_mean_orig = mean(d_orig$SPI_4, na.rm = TRUE),
-    SPI4_mean_int  = mean(d_int$SPI_4, na.rm = TRUE),
-    SPI4_sd_orig   = sd(d_orig$SPI_4, na.rm = TRUE),
-    SPI4_sd_int    = sd(d_int$SPI_4, na.rm = TRUE),
-    SPI8_mean_orig = mean(d_orig$SPI_8, na.rm = TRUE),
-    SPI8_mean_int  = mean(d_int$SPI_8, na.rm = TRUE),
-    SPI8_sd_orig   = sd(d_orig$SPI_8, na.rm = TRUE),
-    SPI8_sd_int    = sd(d_int$SPI_8, na.rm = TRUE)
-  )
-}
-
-sensitivity_table <- map_dfr(FOCAL_STATES, compare_one_state_spi) %>%
-  mutate(
-    SPI1_mean_diff = abs(SPI1_mean_int - SPI1_mean_orig),
-    SPI1_sd_diff   = abs(SPI1_sd_int - SPI1_sd_orig),
-    SPI4_mean_diff = abs(SPI4_mean_int - SPI4_mean_orig),
-    SPI4_sd_diff   = abs(SPI4_sd_int - SPI4_sd_orig),
-    SPI8_mean_diff = abs(SPI8_mean_int - SPI8_mean_orig),
-    SPI8_sd_diff   = abs(SPI8_sd_int - SPI8_sd_orig)
-  )
-
-print(sensitivity_table)
-write_csv(sensitivity_table, file.path(TAB_DIR, "spi_rainfall_interpolation_sensitivity.csv"))
-
-max_mean_diff <- max(c(sensitivity_table$SPI1_mean_diff,
-                       sensitivity_table$SPI4_mean_diff,
-                       sensitivity_table$SPI8_mean_diff), na.rm = TRUE)
-max_sd_diff   <- max(c(sensitivity_table$SPI1_sd_diff,
-                       sensitivity_table$SPI4_sd_diff,
-                       sensitivity_table$SPI8_sd_diff), na.rm = TRUE)
-
-cat(sprintf(
-  "\nLargest mean SPI discrepancy across states/scales: %.3f. Largest SD discrepancy: %.3f.\n",
-  max_mean_diff, max_sd_diff
-))
+cat("\nGamma calibration, diagnostics, and 2018-2025 SPI preparation completed.\n")
