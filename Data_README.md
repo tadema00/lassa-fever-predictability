@@ -7,7 +7,7 @@ pipeline, place the following three files here, using exactly these names:
 | File | Description |
 |---|---|
 | `annual_data.xlsx` | Annual state-level Lassa fever case totals |
-| `Cases_rainfal_data.xlsx` | Weekly state-level case counts and rainfall (mm), columns: `state`, `epi_week`, `year`, `cases`, `rainfall_mm` |
+| `lassa_spi_weekly_2018_2025.xlsx` | Weekly state-level case counts and rainfall (mm), columns: `state`, `epi_week`, `year`, `cases`, `rainfall_mm` |
 | `gadm41_NGA_1.shp` (+ companion `.dbf`/`.shx`/`.prj`) | Nigeria state-boundary shapefile (GADM v4.1, level 1), used for the choropleth maps in `02_spatial_choropleth` |
 
 `000_setup.R` defines the exact paths it expects (`DATA_DIR <- "data"`).
