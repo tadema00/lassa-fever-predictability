@@ -17,26 +17,18 @@ library(here)
 pkgs <- c(
   "tidyverse",   # dplyr, tidyr, ggplot2, purrr, readr, stringr
   "readxl",      # read .xlsx surveillance/climate data
-  "openxlsx",    # write .xlsx outputs
-  "lubridate",   # date/epiweek handling
   "sf",          # spatial vector data (GADM shapefile)
-  "spdep",       # Queen contiguity weights + Global Moran's I
   "biwavelet",   # continuous wavelet transform + wavelet coherence + AR(1) MC surrogate test
   "forecast",    # SARIMA/SARIMAX (Arima with xreg), dm.test(), MASE-style accuracy()
   "MASS",        # fitdistr (Gamma MLE), glm.nb
   "pscl",        # zeroinfl (Zero-Inflated Negative Binomial)
   "lmtest",      # lrtest, waldtest for ZINB vs NB nesting
-  "sandwich",    # vcovCL / robust SEs
-  "signal",      # butter() + filtfilt() zero-phase Butterworth bandpass
   "zoo",         # na.approx (linear interpolation) + na.locf (LOCF/NOCB fill) for rainfall gaps
-  "geosphere",   # great-circle (haversine) distance between state centroids
   "circular",    # circular statistics: Rayleigh test for peak-month consistency
-  "boot",        # bootstrap resampling for alert sensitivity/PPV CIs
   "tseries",     # adf.test()/kpss.test() - stationarity checks before SARIMAX fitting (stage 04)
   "viridis",     # perceptually uniform palettes for choropleths
   "patchwork",   # combine ggplot panels
   "gridExtra",   # grid.arrange() for multi-panel phase plots (stage 03b)
-  "scico",       # additional diverging/sequential palettes
   "cowplot",     # cowplot::get_legend() for the shared choropleth legend (stage 02)
   "e1071",       # skewness()/kurtosis() for the SPI diagnostic summary (stage 01a)
   "goftest"      # Anderson-Darling goodness-of-fit test for the Gamma fit (stage 01a)
@@ -74,12 +66,13 @@ dir.create(TAB_DIR, recursive = TRUE, showWarnings = FALSE)
 
 SHAPEFILE   <- file.path(DATA_DIR, "gadm41_NGA_1.shp")
 ANNUAL_XLSX <- file.path(DATA_DIR, "annual_data.xlsx")
-WEEKLY_XLSX <- file.path(DATA_DIR, "Cases_rainfal_data.xlsx")
+CHIRPS      <- file.path(DATA_DIR, "CHIRPS_v2_Weekly_Rainfall_Six_States_1991_2025.csv")
+Lassa       <- file.path(DATA_DIR, "Lassa_Climate_Cases_Primary_2018_2025.csv")
 
 # ---------------------------------------------------------------------------
 # Check that required input data files exist
 # ---------------------------------------------------------------------------
-required_files <- c(SHAPEFILE, ANNUAL_XLSX, WEEKLY_XLSX)
+required_files <- c(SHAPEFILE, ANNUAL_XLSX, CHIRPS, Lassa)
 missing <- required_files[!file.exists(required_files)]
 if (length(missing) > 0) {
   stop(
@@ -118,65 +111,114 @@ DATA_NOTE <- paste(
 )
 
 # ---------------------------------------------------------------------------
-# Shared helper: SPI calculation from fitted baseline parameters
-# Implements Stagge et al. (2015) center-of-probability-mass adjustment for
-# zero precipitation: H(0) = q / 2 (with Weibull floor if q == 0 out-of-sample),
-# and H(x) = q + (1 - q) * G(x) for x > 0.
-# Defined centrally here so 001 and 003 remain strictly synchronized.
+# Shared helper: seasonal, zero-adjusted Gamma SPI
+# Calibration: 1991-2020 CHIRPS reference period
+# Seasonal window: 49-day circular window
 # ---------------------------------------------------------------------------
-compute_spi_from_baseline <- function(df, baseline_df, scale_val) {
-  acc_col <- paste0("Rain_acc_", scale_val)
-  spi_col <- paste0("SPI_", scale_val)
+compute_spi_from_gamma <- function(
+    df,
+    gamma_fits,
+    scales = c("SPI1w", "SPI4w", "SPI8w")
+) {
   
-  base_sub <- baseline_df %>%
-    dplyr::filter(Scale == scale_val) %>%
-    dplyr::select(State, Epi_Week, shape, rate, q, n_total, empirical_fn)
+  required_data <- c("state", "week_start", "calendar_day")
+  required_fits <- c(
+    "state", "scale", "target_day",
+    "q_zero", "shape", "rate"
+  )
   
-  df_joined <- df %>%
-    dplyr::left_join(base_sub, by = c("State", "Epi_Week"))
-  
-  spi_vals <- numeric(nrow(df_joined))
-  
-  for (i in seq_len(nrow(df_joined))) {
-    val     <- df_joined[[acc_col]][i]
-    q_val   <- df_joined$q[i]
-    shape   <- df_joined$shape[i]
-    rate    <- df_joined$rate[i]
-    n_tot   <- df_joined$n_total[i]
-    emp_cell <- df_joined$empirical_fn[i]
-    emp_fn  <- if (is.list(emp_cell)) emp_cell[[1]] else NULL
-    
-    if (is.na(val) || is.na(q_val)) {
-      spi_vals[i] <- NA_real_
-      next
-    }
-    
-    if (val == 0) {
-      # Center-of-mass for zero precipitation (Stagge et al., 2015).
-      # If q_val == 0 in training but val == 0 occurs out-of-sample,
-      # use Weibull plotting-position floor 1 / (2 * (n_tot + 1)).
-      if (q_val > 0) {
-        H_val <- q_val / 2
-      } else {
-        H_val <- if (!is.na(n_tot) && n_tot > 0) 1 / (2 * (n_tot + 1)) else 0.01
-      }
-    } else {
-      if (is.na(shape) || is.na(rate) || shape <= 0 || rate <= 0 || !is.function(emp_fn)) {
-        prob_nz <- if (is.function(emp_fn)) emp_fn(val) else 0.5
-        H_val   <- q_val + (1 - q_val) * prob_nz
-      } else {
-        prob_nz <- stats::pgamma(val, shape = shape, rate = rate)
-        H_val   <- q_val + (1 - q_val) * prob_nz
-      }
-    }
-    
-    H_val <- pmin(pmax(H_val, 1e-10), 1.0 - 1e-10)
-    s_val <- stats::qnorm(H_val)
-    spi_vals[i] <- if (is.finite(s_val)) s_val else 0.0
+  if (!all(required_data %in% names(df))) {
+    stop("Required columns are missing from the rainfall data.")
   }
   
-  df_joined[[spi_col]] <- spi_vals
-  df_joined %>% dplyr::select(-shape, -rate, -q, -n_total, -empirical_fn)
+  if (!all(required_fits %in% names(gamma_fits))) {
+    stop("Required columns are missing from gamma_fits.")
+  }
+  
+  if (anyDuplicated(
+    gamma_fits[c("state", "scale", "target_day")]
+  ) > 0) {
+    stop("Duplicate state-scale-target_day combinations in gamma_fits.")
+  }
+  
+  result <- df
+  
+  for (sc in scales) {
+    
+    rain_col <- paste0(sc, "_rain")
+    spi_col  <- paste0(sc, "_SPI")
+    
+    if (!rain_col %in% names(result)) {
+      stop("Missing rainfall accumulation column: ", rain_col)
+    }
+    
+    if (any(result[[rain_col]] < 0, na.rm = TRUE)) {
+      stop("Negative rainfall accumulation detected in ", rain_col)
+    }
+    
+    parameters <- gamma_fits %>%
+      dplyr::filter(scale == sc) %>%
+      dplyr::select(
+        state,
+        target_day,
+        q_zero,
+        shape,
+        rate
+      )
+    
+    result <- result %>%
+      dplyr::left_join(
+        parameters,
+        by = c(
+          "state" = "state",
+          "calendar_day" = "target_day"
+        )
+      )
+    
+    rainfall <- result[[rain_col]]
+    
+    probability <- rep(NA_real_, nrow(result))
+    
+    valid <- is.finite(rainfall) &
+      !is.na(result$q_zero) &
+      !is.na(result$shape) &
+      !is.na(result$rate)
+    
+    zero     <- valid & rainfall == 0
+    positive <- valid & rainfall > 0
+    
+    unexpected_zero <- zero & result$q_zero == 0
+    
+    if (any(unexpected_zero, na.rm = TRUE)) {
+      warning(
+        sum(unexpected_zero, na.rm = TRUE),
+        " zero-rainfall observations occurred where reference q_zero = 0."
+      )
+    }
+    
+    probability[zero] <- result$q_zero[zero] / 2
+    
+    probability[positive] <-
+      result$q_zero[positive] +
+      (1 - result$q_zero[positive]) *
+      stats::pgamma(
+        rainfall[positive],
+        shape = result$shape[positive],
+        rate  = result$rate[positive]
+      )
+    
+    probability <- pmin(
+      pmax(probability, 1e-10),
+      1 - 1e-10
+    )
+    
+    result[[spi_col]] <- stats::qnorm(probability)
+    
+    result <- result %>%
+      dplyr::select(-q_zero, -shape, -rate)
+  }
+  
+  result
 }
 
 # Standard MASE against a seasonal-naive benchmark (Hyndman & Koehler 2006)
@@ -186,9 +228,5 @@ mase <- function(actual, predicted, train_actual, season = 52) {
   mean(abs(actual - predicted), na.rm = TRUE) / scale
 }
 
-# Great-circle distance in km between two lon/lat points
-great_circle_km <- function(lon1, lat1, lon2, lat2) {
-  geosphere::distHaversine(cbind(lon1, lat1), cbind(lon2, lat2)) / 1000
-}
-
 cat("Setup complete. Packages loaded, constants defined, data files verified.\n")
+
